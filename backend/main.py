@@ -20,10 +20,16 @@ import requests
 import spiceypy as spice
 from spiceypy.utils.exceptions import SpiceyError
 from datetime import datetime, timezone
-from contextlib import asynccontextmanager
-from threading import Lock
+from contextlib import asynccontextmanager, contextmanager
+from threading import Lock, BoundedSemaphore
+from time import monotonic
+import logging
+import psutil
 from typing import Annotated, Literal
 from terrain import MAX_DISTANCE_M, TerrainDataError
+from terrain import get_terrain
+from data_access.config import DataAccessError
+from data_access.storage import metrics
 from weather import get_launch_weather
 from landing_analysis import analyze_landing_site, region_map
 import shapefile
@@ -46,6 +52,30 @@ mission_profile = {
 
 # SPICE uses shared process-wide state and must not be called concurrently.
 spice_lock = Lock()
+analysis_slots = BoundedSemaphore(1)
+data_log = logging.getLogger("lunav.data")
+
+
+@contextmanager
+def scientific_request():
+    # Reject overload rather than accumulating waiting threads and large arrays.
+    if not analysis_slots.acquire(blocking=False):
+        raise HTTPException(status_code=503, detail="Scientific analysis is busy. Please retry.",
+                            headers={"Retry-After": "5"})
+    started = monotonic()
+    before = metrics()
+    try:
+        yield
+    finally:
+        try:
+            if get_terrain.cache_info().currsize:
+                get_terrain().flush_horizons()
+        finally:
+            after = metrics()
+            data_log.info("Scientific request seconds=%.3f rss_mb=%.1f storage=%s", monotonic() - started,
+                          psutil.Process().memory_info().rss / 1024**2,
+                          {k: round(v - before.get(k, 0), 4) for k, v in after.items()})
+            analysis_slots.release()
 
 Latitude = Annotated[float, Field(ge=-90, le=90, allow_inf_nan=False)]
 Longitude = Annotated[float, Field(ge=-180, le=180, allow_inf_nan=False)]
@@ -123,8 +153,8 @@ async def spice_error_handler(request: Request, exc: SpiceyError):
     )
 
 
-@app.exception_handler(TerrainDataError)
-async def terrain_error_handler(request: Request, exc: TerrainDataError):
+@app.exception_handler(DataAccessError)
+async def terrain_error_handler(request: Request, exc: DataAccessError):
     return JSONResponse(status_code=503, content={"detail": str(exc)})
 
 
@@ -225,20 +255,20 @@ def lunar_site_angle(
 @app.get("/earth_visibility")
 def earth_visibility(params: Annotated[VisibilityQuery, Query()]):
     """Check Earth's centre against sampled terrain; null means insufficient DEM coverage."""
-    with spice_lock:
+    with scientific_request(), spice_lock:
         return check_earth_visibility(**params.model_dump())
 
 
 @app.get("/sunlight")
 def sunlight(params: Annotated[VisibilityQuery, Query()]):
     """Check direct Sun-centre visibility, not partial sunlight, eclipses or irradiance."""
-    with spice_lock:
+    with scientific_request(), spice_lock:
         return check_sunlight(**params.model_dump())
 
 @app.post("/landing_analysis")
 def landing_analysis(params: LandingAnalysisRequest):
     """Estimate a surface stay from an assumed landing ET, independently of descent."""
-    with spice_lock:
+    with scientific_request(), spice_lock:
         return analyze_landing_site(**params.model_dump())
 
 

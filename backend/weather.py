@@ -5,7 +5,6 @@ import io
 import os
 from datetime import datetime, timezone
 from math import isclose, isfinite
-from dotenv import load_dotenv
 
 import requests
 
@@ -57,11 +56,9 @@ def get_launch_weather(liftoff_times, latitude, longitude):
         }
         for time in dict.fromkeys(liftoff_times)
     }
-    load_dotenv()
     username = os.getenv("METEOMATICS_USERNAME")
     password = os.getenv("METEOMATICS_PASSWORD")
 
-    print(username, password)
     if not results or not username or not password:
         return results
 

@@ -14,6 +14,9 @@ import spiceypy as spice
 
 from lunar_engine import check_earth_visibility, check_sunlight
 from terrain import MOON_RADIUS_M, TerrainDataError, get_terrain, validate_observer, MAX_DISTANCE_M
+from data_access.config import DataAccessError, remote_enabled
+from data_access import geology as remote_geology, hydrogen as remote_hydrogen
+from data_access.storage import catalog, read_bytes
 
 DATA = Path(__file__).resolve().parent / "data"
 GIS = DATA / "Unified_Geologic_Map_of_the_Moon_GIS" / "Lunar_GIS"
@@ -34,6 +37,8 @@ def hydrogen_grid():
 
 
 def hydrogen_at(lat, lon):
+    if remote_enabled():
+        return remote_hydrogen.at(lat, lon)
     lons, lats, grid = hydrogen_grid()
     # Longitude distance is circular, including the two cells adjacent to the seam.
     col = int(np.argmin(np.abs((lons - lon + 180) % 360 - 180)))
@@ -49,6 +54,8 @@ def hydrogen_at(lat, lon):
 
 @lru_cache(maxsize=1)
 def geology_definitions():
+    if remote_enabled():
+        return remote_geology.definitions()
     folder = GIS / "Symbol_LayerDefinitions"
     with (folder / "Unified_Geologic_Map_of_the_Moon_DOMU_descriptions.csv").open(
         encoding="utf-8-sig", newline=""
@@ -65,6 +72,17 @@ def region_bounds(lat, lon):
     return [lon - 8, centre_lat - 4, lon + 8, centre_lat + 4]
 
 
+def geology_records(bbox=None):
+    if remote_enabled():
+        if bbox is None:
+            raise DataAccessError("query_limit", "Global geology must use the precomputed overlay.")
+        yield from remote_geology.records(bbox)
+    else:
+        with shapefile.Reader(str(GIS / "Shapefiles" / "GeoUnits.shp")) as reader:
+            for record in reader.iterShapeRecords(bbox=bbox, fields=["FIRST_Unit"]):
+                yield record.record["FIRST_Unit"], record.shape.__geo_interface__
+
+
 @lru_cache(maxsize=16)
 def geology_region(lat, lon):
     west, south, east, north = region_bounds(lat, lon)
@@ -73,31 +91,32 @@ def geology_region(lat, lon):
     transform = from_bounds(west, south, east, north, MAP_WIDTH, MAP_HEIGHT)
     point_transform = from_bounds(lon - 1e-7, lat - 1e-7, lon + 1e-7, lat + 1e-7, 1, 1)
     shapes, units = [], []
+    labels = np.zeros((MAP_HEIGHT, MAP_WIDTH), dtype="uint16")
     site_unit = None
-    with shapefile.Reader(str(GIS / "Shapefiles" / "GeoUnits.shp")) as reader:
-        # Query shifted source windows so regions crossing +/-180 degrees remain continuous.
-        for shift in (-360, 0, 360):
-            bbox = [(west - shift) * metres_per_degree, south * metres_per_degree,
-                    (east - shift) * metres_per_degree, north * metres_per_degree]
-            for record in reader.iterShapeRecords(bbox=bbox, fields=["FIRST_Unit"]):
-                code = record.record["FIRST_Unit"]
-                geometry = record.shape.__geo_interface__
+    # Query shifted source windows so regions crossing +/-180 degrees remain continuous.
+    for shift in (-360, 0, 360):
+        bbox = [(west - shift) * metres_per_degree, south * metres_per_degree,
+                (east - shift) * metres_per_degree, north * metres_per_degree]
+        for code, geometry in geology_records(bbox):
 
-                def coordinates(rings):
-                    return [[(x / metres_per_degree + shift, y / metres_per_degree)
-                             for x, y in ring] for ring in rings]
+            def coordinates(rings):
+                return [[(x / metres_per_degree + shift, y / metres_per_degree)
+                         for x, y in ring] for ring in rings]
 
-                if geometry["type"] == "Polygon":
-                    geometry["coordinates"] = coordinates(geometry["coordinates"])
-                else:
-                    geometry["coordinates"] = [coordinates(poly) for poly in geometry["coordinates"]]
-                if code not in units:
-                    units.append(code)
-                shapes.append((geometry, units.index(code) + 1))
-                if rasterize([(geometry, 1)], out_shape=(1, 1), transform=point_transform)[0, 0]:
-                    site_unit = code
-    labels = rasterize(shapes, out_shape=(MAP_HEIGHT, MAP_WIDTH), transform=transform,
-                       dtype="uint16") if shapes else np.zeros((MAP_HEIGHT, MAP_WIDTH), dtype="uint16")
+            if geometry["type"] == "Polygon":
+                geometry["coordinates"] = coordinates(geometry["coordinates"])
+            else:
+                geometry["coordinates"] = [coordinates(poly) for poly in geometry["coordinates"]]
+            if code not in units:
+                units.append(code)
+            shapes.append((geometry, units.index(code) + 1))
+            if rasterize([(geometry, 1)], out_shape=(1, 1), transform=point_transform)[0, 0]:
+                site_unit = code
+            if len(shapes) >= 16:
+                rasterize(shapes, out=labels, transform=transform)
+                shapes.clear()
+    if shapes:
+        rasterize(shapes, out=labels, transform=transform)
     legend = [{"code": code, "name": descriptions.get(code, {}).get("Name", code),
                "color": colors.get(code, "#888888")} for code in units]
     detail = descriptions.get(site_unit, {})
@@ -114,8 +133,10 @@ def region_context(lat, lon):
               "geology_legend": [], "warnings": []}
     try:
         result["hydrogen"] = hydrogen_at(lat, lon)
-    except (OSError, ValueError) as exc:
-        result["warnings"].append(f"Hydrogen dataset unavailable: {exc}")
+    except DataAccessError as exc:
+        result["warnings"].append(f"Hydrogen data unavailable ({exc.code}); abundance is unknown.")
+    except (OSError, ValueError):
+        result["warnings"].append("Hydrogen dataset unavailable; abundance is unknown.")
     try:
         _, result["geology_legend"], result["geology"] = geology_region(lat, lon)
         descriptions, colors = geology_definitions()
@@ -123,8 +144,10 @@ def region_context(lat, lon):
             {"code": code, "name": descriptions.get(code, {}).get("Name", code), "color": color}
             for code, color in colors.items()
         ]
-    except (OSError, ValueError, shapefile.ShapefileException) as exc:
-        result["warnings"].append(f"Geologic dataset unavailable: {exc}")
+    except DataAccessError as exc:
+        result["warnings"].append(f"Geologic data unavailable ({exc.code}); unit classification is unknown.")
+    except (OSError, ValueError, shapefile.ShapefileException):
+        result["warnings"].append("Geologic dataset unavailable; unit classification is unknown.")
     return result
 
 
@@ -135,6 +158,16 @@ def region_map(lat, lon, layer):
 
 @lru_cache(maxsize=2)
 def global_overlay(layer):
+    if remote_enabled():
+        spec = catalog()["overlays"].get(layer)
+        if spec is None:
+            raise DataAccessError("missing_layer", "The requested map layer is unavailable.")
+        return read_bytes(spec["key"], etag=spec["etag"], limit=8 * 1024 * 1024)
+    return render_global_overlay(layer)
+
+
+def render_global_overlay(layer):
+    """Offline renderer also used by local mode. No remote full-dataset fallback."""
     width, height = 1440, 720
     if layer == "geology":
         _, colors = geology_definitions()
@@ -143,18 +176,16 @@ def global_overlay(layer):
         extent_x, extent_y = radians(180) * MOON_RADIUS_M, radians(90) * MOON_RADIUS_M
         transform = from_bounds(-extent_x, -extent_y, extent_x, extent_y, width, height)
         shapes = []
-        with shapefile.Reader(str(GIS / "Shapefiles" / "GeoUnits.shp")) as reader:
-            for record in reader.iterShapeRecords(fields=["FIRST_Unit"]):
-                code = record.record["FIRST_Unit"]
-                if code not in units:
-                    units.append(code)
-                shapes.append((record.shape.__geo_interface__, units.index(code) + 1))
-                # Bound geometry memory while painting the full 126 MB shapefile.
-                if len(shapes) == 128:
-                    rasterize(shapes, out=labels, transform=transform)
-                    shapes.clear()
-            if shapes:
+        for code, geometry in geology_records():
+            if code not in units:
+                units.append(code)
+            shapes.append((geometry, units.index(code) + 1))
+            # Bound geometry memory while painting the full 126 MB shapefile.
+            if len(shapes) == 128:
                 rasterize(shapes, out=labels, transform=transform)
+                shapes.clear()
+        if shapes:
+            rasterize(shapes, out=labels, transform=transform)
         palette = [[0, 0, 0, 0]] + [
             list(bytes.fromhex(colors.get(code, "#888888").lstrip("#"))) + [145] for code in units
         ]
@@ -234,7 +265,7 @@ def analyze_landing_site(lat, lon, et, duration_hours=120):
                     "sunlight or Earth-visibility hours unknown. Terrain coverage is required "
                     "up to 120 km from this site; unknown hours are not counted as visible."
                 )
-    except TerrainDataError as exc:
+    except DataAccessError as exc:
         context["warnings"].append(str(exc))
         sunlight = earth = [None] * duration_hours
     both = [False if sun is False or visible is False else

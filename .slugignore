@@ -1,0 +1,9 @@
+/backend/data/
+/backend/r2_processed/
+/prep/
+/backend/.venv/
+/backend/.env
+/backend/test_*.py
+/backend/migrate_to_r2.py
+/backend/prepare_r2_data.py
+/backend/validate_r2_data.py

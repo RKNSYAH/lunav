@@ -34,3 +34,7 @@ Thumbs.db
 # Vite
 vite.config.js.timestamp-*
 vite.config.ts.timestamp-*
+
+#processed data
+/backend/r2_processed/
+/backend/data/
