@@ -5,14 +5,13 @@ import {
 	Cartesian3,
 	Color,
 	EllipsoidalOccluder,
-	HorizontalOrigin,
-	LabelCollection,
-	LabelStyle,
 	ScreenSpaceEventHandler,
 	ScreenSpaceEventType,
+	type Billboard,
 	type Cesium3DTileset,
 	type Scene
 } from 'cesium';
+import './bodyMarkers.css';
 
 export type BodyName = 'earth' | 'moon';
 
@@ -23,13 +22,9 @@ const NORMAL_COLOR = Color.fromCssColorString('#e3e3e3');
 const HOVER_COLOR = Color.fromCssColorString('#f2f2f2');
 
 function ringImage(hovered: boolean) {
+	// A single stroke keeps the edge crisp; hover changes opacity, not its width.
 	const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256">
-		<g fill="none" stroke="white">
-			<circle cx="128" cy="128" r="96" stroke-width="16" opacity="${hovered ? 0.04 : 0.01}"/>
-			<circle cx="128" cy="128" r="96" stroke-width="8" opacity="${hovered ? 0.08 : 0.02}"/>
-			<circle cx="128" cy="128" r="96" stroke-width="4" opacity="${hovered ? 0.16 : 0.04}"/>
-			<circle cx="128" cy="128" r="96" stroke-width="3" opacity="${hovered ? 1 : 0.75}"/>
-		</g>
+		<circle cx="128" cy="128" r="96" fill="none" stroke="white" stroke-width="3" opacity="${hovered ? 1 : 0.75}"/>
 	</svg>`;
 	return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
@@ -37,9 +32,13 @@ function ringImage(hovered: boolean) {
 const NORMAL_RING = ringImage(false);
 const HOVER_RING = ringImage(true);
 
-export function createBodyMarkers(scene: Scene) {
+export function createBodyMarkers(scene: Scene, onSelect?: (marker: Billboard) => void) {
 	const billboards = scene.primitives.add(new BillboardCollection({ scene }));
-	const labels = scene.primitives.add(new LabelCollection({ scene }));
+	// Native text stays outside WebGL glyph textures and scene post-processing.
+	const labels = document.createElement('div');
+	labels.className = 'body-marker-labels';
+	scene.canvas.parentElement!.append(labels);
+	const labelEvents = new AbortController();
 	const occluder = new EllipsoidalOccluder(scene.ellipsoid, scene.camera.positionWC);
 	const centerSphere = new BoundingSphere();
 	const toBody = new Cartesian3();
@@ -47,17 +46,20 @@ export function createBodyMarkers(scene: Scene) {
 	const handler = new ScreenSpaceEventHandler(scene.canvas);
 	const primaryFont =
 		getComputedStyle(scene.canvas).getPropertyValue('--font-primary').trim() || 'sans-serif';
-	const labelFont = `14px ${primaryFont}`;
-	let fontReady = document.fonts.check(labelFont, 'Earth Moon');
-	let destroyed = false;
+	labels.style.setProperty('--font-primary', primaryFont);
 	let orbitedBody: BodyName | undefined;
 	let moonTileset: Cesium3DTileset | undefined;
 
 	function addMarker(body: BodyName, text: string, radius: number) {
 		const id = { body };
-		return {
+		const label = document.createElement('button');
+		label.type = 'button';
+		label.className = 'body-marker-label';
+		label.textContent = text;
+		label.hidden = true;
+		labels.append(label);
+		const marker = {
 			body,
-			text,
 			id,
 			radius,
 			available: body === 'earth',
@@ -72,37 +74,27 @@ export function createBodyMarkers(scene: Scene) {
 				color: NORMAL_COLOR,
 				disableDepthTestDistance: Number.POSITIVE_INFINITY
 			}),
-			label: labels.add({
-				id,
-				position: Cartesian3.ZERO,
-				show: false,
-				// Avoid caching fallback glyphs before the primary web font has loaded.
-				text: fontReady ? text : '',
-				font: labelFont,
-				style: LabelStyle.FILL_AND_OUTLINE,
-				fillColor: NORMAL_COLOR,
-				outlineColor: Color.BLACK,
-				outlineWidth: 2,
-				horizontalOrigin: HorizontalOrigin.LEFT,
-				disableDepthTestDistance: Number.POSITIVE_INFINITY
-			})
+			label
 		};
+		const options = { signal: labelEvents.signal };
+		label.addEventListener('pointerenter', () => setHovered(body), options);
+		label.addEventListener('pointerleave', () => setHovered(undefined), options);
+		label.addEventListener('focus', () => setHovered(body), options);
+		label.addEventListener('blur', () => setHovered(undefined), options);
+		label.addEventListener(
+			'click',
+			() => {
+				if (marker.billboard.show && !label.hidden) onSelect?.(marker.billboard);
+			},
+			options
+		);
+		return marker;
 	}
 
 	const earth = addMarker('earth', 'Earth', scene.ellipsoid.maximumRadius);
 	const moon = addMarker('moon', 'Moon', 0);
 	const markers = [earth, moon];
 	let hovered: BodyName | undefined;
-
-	if (!fontReady) {
-		const showLabels = () => {
-			if (destroyed) return;
-			fontReady = true;
-			for (const marker of markers) marker.label.text = marker.text;
-			scene.requestRender();
-		};
-		void document.fonts.load(labelFont, 'Earth Moon').then(showLabels, showLabels);
-	}
 
 	function getPickedBody(picked: unknown): BodyName | undefined {
 		if (!picked || typeof picked !== 'object' || !('id' in picked)) return;
@@ -117,7 +109,7 @@ export function createBodyMarkers(scene: Scene) {
 			const active = marker.body === body;
 			marker.billboard.image = active ? HOVER_RING : NORMAL_RING;
 			marker.billboard.color = active ? HOVER_COLOR : NORMAL_COLOR;
-			marker.label.fillColor = active ? HOVER_COLOR : NORMAL_COLOR;
+			marker.label.classList.toggle('is-highlighted', active);
 		}
 		scene.requestRender();
 	}
@@ -158,8 +150,9 @@ export function createBodyMarkers(scene: Scene) {
 				Cartesian3.dot(toBody, camera.directionWC) > 0 &&
 				(marker.body === 'earth' || occluder.isPointVisible(marker.position));
 			marker.billboard.show = visible;
-			marker.label.show = visible && fontReady;
+			marker.label.hidden = !visible;
 			if (!visible) {
+				if (document.activeElement === marker.label) scene.canvas.focus();
 				if (hovered === marker.body) clearHover();
 				continue;
 			}
@@ -176,12 +169,29 @@ export function createBodyMarkers(scene: Scene) {
 			marker.billboard.position = marker.position;
 			marker.billboard.width = diameter / RING_IMAGE_FRACTION;
 			marker.billboard.height = diameter / RING_IMAGE_FRACTION;
-			marker.label.position = marker.position;
-			marker.label.pixelOffset = new Cartesian2(diameter / 2 + 8, 0);
+		}
+	}
+
+	function updateLabels() {
+		const density = window.devicePixelRatio || 1;
+		const snap = (value: number) => Math.round(value * density) / density;
+		for (const marker of markers) {
+			if (!marker.billboard.show) continue;
+			const point = scene.cartesianToCanvasCoordinates(marker.position);
+			if (!point || !Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+				marker.label.hidden = true;
+				continue;
+			}
+			const radius = (marker.billboard.width! * RING_IMAGE_FRACTION) / 2;
+			// Use CSS coordinates and device-pixel-aligned positions, without transforms.
+			marker.label.style.left = `${snap(point.x + radius + 8)}px`;
+			marker.label.style.top = `${snap(point.y - 12)}px`;
+			marker.label.hidden = false;
 		}
 	}
 
 	const removePreRender = scene.preRender.addEventListener(updateVisibility);
+	const removePostRender = scene.postRender.addEventListener(updateLabels);
 
 	return {
 		features: markers.map((marker) => marker.billboard),
@@ -192,6 +202,7 @@ export function createBodyMarkers(scene: Scene) {
 		setOrbitedBody(body: BodyName | undefined) {
 			orbitedBody = body;
 			updateVisibility();
+			updateLabels();
 			scene.requestRender();
 		},
 		setMoon(position: Cartesian3 | undefined, radius: number) {
@@ -200,14 +211,15 @@ export function createBodyMarkers(scene: Scene) {
 			if (position) Cartesian3.clone(position, moon.position);
 		},
 		destroy() {
-			destroyed = true;
 			removePreRender();
+			removePostRender();
+			labelEvents.abort();
+			labels.remove();
 			handler.destroy();
 			scene.canvas.removeEventListener('mouseleave', clearHover);
 			scene.canvas.style.cursor = previousCursor;
 			if (!scene.isDestroyed()) {
 				scene.primitives.remove(billboards);
-				scene.primitives.remove(labels);
 			}
 		}
 	};

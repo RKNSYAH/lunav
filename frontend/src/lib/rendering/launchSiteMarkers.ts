@@ -18,13 +18,13 @@ export interface LaunchSite {
 	altitude?: number;
 }
 
-const DIAMOND_ICON = '/icons/square_24dp_E3E3E3_FILL1_wght400_GRAD0_opsz24.svg';
+export const DIAMOND_ICON = '/icons/square_24dp_E3E3E3_FILL1_wght400_GRAD0_opsz24.svg';
 const NORMAL_DIAMOND_ICON = '/icons/square_24dp_E3E3E3_FILL0_wght400_GRAD0_opsz24.svg';
-const FRAME_ICON = '/icons/crop_free_24dp_E3E3E3_FILL0_wght400_GRAD0_opsz24.svg';
+export const FRAME_ICON = '/icons/crop_free_24dp_E3E3E3_FILL0_wght400_GRAD0_opsz24.svg';
 
 const NORMAL_COLOR = Color.WHITE;
-const SELECTED_COLOR = Color.fromCssColorString('#55efb2');
-const BRACKET_COLOR = Color.fromCssColorString('#adffe0');
+export const SELECTED_COLOR = Color.fromCssColorString('#55efb2');
+export const BRACKET_COLOR = Color.fromCssColorString('#adffe0');
 
 export function createLaunchSiteMarkers(
 	viewer: Viewer,

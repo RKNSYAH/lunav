@@ -29,7 +29,5 @@ export default function getMoonPose(time: JulianDate, samples: { time: JulianDat
 
     const rotationFixed = Matrix3.multiply(inertialToFixed, moonToJ2000, new Matrix3());
 
-    console.log(Cartesian3.magnitude(samples[0].position) / 1000)
-
     return Matrix4.fromRotationTranslation(rotationFixed, positionFixed);
 }

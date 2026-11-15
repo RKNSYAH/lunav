@@ -25,12 +25,20 @@
 		Cartesian2,
 		CustomShader,
 		LightingModel,
-		UniformType
+		UniformType,
+		BillboardCollection
 	} from 'cesium';
 	import 'cesium/Build/Cesium/Widgets/widgets.css';
 	import TimelinePanel from '../lib/components/TimelinePanel.svelte';
 	import { createSelectiveBloom } from '../lib/rendering/selectiveBloom';
-	import { createLaunchSiteMarkers, type LaunchSite } from '../lib/rendering/launchSiteMarkers';
+	import {
+		createLaunchSiteMarkers,
+		DIAMOND_ICON,
+		FRAME_ICON,
+		SELECTED_COLOR,
+		BRACKET_COLOR,
+		type LaunchSite
+	} from '../lib/rendering/launchSiteMarkers';
 	import { createInertialCamera } from '../lib/rendering/inertialCamera';
 	import { createFadingTrailMaterial } from '../lib/rendering/fadingTrailMaterial';
 	import getMoonPose from '#lib/rendering/moonInterpolation.ts';
@@ -39,6 +47,7 @@
 	import { createSmoothZoom } from '../lib/rendering/smoothZoom';
 	import { createMoonOrbit } from '../lib/rendering/moonOrbit';
 	import { createBodyMarkers } from '../lib/rendering/bodyMarkers';
+	import { createCloudLayer } from '../lib/rendering/cloudLayer';
 
 	interface MoonStates {
 		time: string;
@@ -56,8 +65,14 @@
 	let selectedSite = $derived(entity ? launchSites[entity.id] : undefined);
 	let siteLabel = $state<{ x: number; y: number } | null>(null);
 	let moonPositions = $state.raw<MoonStates[]>([]);
+	let selectedMoonPoint = $state.raw<{
+		position: Cartesian3;
+		latitude: number;
+		longitude: number;
+	} | null>(null);
 
 	function closeSitePopup() {
+		selectedMoonPoint = null;
 		if (viewer) viewer.selectedEntity = undefined;
 	}
 
@@ -89,7 +104,6 @@
 				position,
 				orientation: data.orientation[index][1]
 			}));
-			console.log('Moon positions fetched:', moonPositions);
 		} catch (error) {
 			console.error('Error fetching moon positions:', error);
 		}
@@ -120,11 +134,17 @@
 		}
 
 		const activeViewer = viewer;
+		// Render at native display density instead of upscaling CSS-pixel output.
+		activeViewer.useBrowserRecommendedResolution = false;
+		activeViewer.resolutionScale = 1;
 		const scene = activeViewer.scene;
 		const globe = scene.globe;
 		const inertialCamera = createInertialCamera(scene);
 		const moonOrbit = createMoonOrbit(scene);
-		const bodyMarkers = createBodyMarkers(scene);
+		const bodyMarkers = createBodyMarkers(scene, (marker) => {
+			const position = scene.cartesianToCanvasCoordinates(marker.position);
+			if (position) handleSceneClick({ position }, { id: marker.id });
+		});
 		bodyMarkers.setOrbitedBody('earth');
 		const earthDestination = Cartesian3.clone(scene.camera.positionWC);
 		const earthDirection = Cartesian3.clone(scene.camera.directionWC);
@@ -133,8 +153,36 @@
 		let moonOrbitActive = false;
 		let flyingToMoon = false;
 		let moonRadius = 0;
+		const moonSelection = scene.primitives.add(new BillboardCollection({ scene }));
+		const moonPointMarker = moonSelection.add({
+			show: false,
+			position: Cartesian3.ZERO,
+			image: DIAMOND_ICON,
+			width: 14,
+			height: 14,
+			rotation: Math.PI / 4,
+			color: SELECTED_COLOR,
+			eyeOffset: new Cartesian3(0, 0, -10)
+		});
+		const moonPointFrame = moonSelection.add({
+			show: false,
+			position: Cartesian3.ZERO,
+			image: FRAME_ICON,
+			width: 32,
+			height: 32,
+			color: BRACKET_COLOR,
+			eyeOffset: new Cartesian3(0, 0, -10)
+		});
+		const removeMoonSelection = scene.preRender.addEventListener(() => {
+			moonPointMarker.show = moonOrbitActive && selectedMoonPoint !== null;
+			moonPointFrame.show = moonPointMarker.show;
+			if (!selectedMoonPoint) return;
+			moonPointMarker.position = selectedMoonPoint.position;
+			moonPointFrame.position = selectedMoonPoint.position;
+		});
 		let removeMoonUpdate: (() => void) | undefined;
-		let selectPickedMoon: ((picked: ReturnType<typeof scene.pick>) => boolean) | undefined;
+		let selectPickedMoon:
+			((picked: ReturnType<typeof scene.pick>, position: Cartesian2) => boolean) | undefined;
 		const smoothZoom = createSmoothZoom(scene, () => {
 			if (moonOrbitActive) return moonRadius;
 			const surface = globe.ellipsoid.scaleToGeocentricSurface(
@@ -155,16 +203,21 @@
 		function stopMoonOrbit() {
 			if (!moonOrbitActive) return;
 			moonOrbitActive = false;
+			selectedMoonPoint = null;
+			moonPointMarker.show = false;
+			moonPointFrame.show = false;
 			moonOrbit.stop();
 			bodyMarkers.setOrbitedBody('earth');
 			launchSiteMarkers?.setVisible(true);
 		}
 
 		// Install navigation immediately so Earth works even if Moon data is unavailable.
-		handler.setInputAction((event: { position: Cartesian2 }) => {
-			const picked = scene.pick(event.position);
+		function handleSceneClick(
+			event: { position: Cartesian2 },
+			picked = scene.pick(event.position)
+		) {
 			const pickedBody = bodyMarkers.getPickedBody(picked);
-			if (selectPickedMoon?.(picked)) return;
+			if (selectPickedMoon?.(picked, event.position)) return;
 
 			const pickRay = camera.getPickRay(event.position);
 			if (
@@ -188,7 +241,8 @@
 			if (flyingToMoon) cameraFlight.cancel();
 			stopMoonOrbit();
 			previousClick?.(event as never);
-		}, ScreenSpaceEventType.LEFT_CLICK);
+		}
+		handler.setInputAction(handleSceneClick, ScreenSpaceEventType.LEFT_CLICK);
 
 		const removeBodyClick = () => {
 			if (previousClick) {
@@ -319,12 +373,33 @@
 				let moonPose: ReturnType<typeof getMoonPose>;
 				let moonCameraFrame: ReturnType<typeof getMoonCameraFrame>;
 
-				selectPickedMoon = (picked) => {
+				selectPickedMoon = (picked, position) => {
+					if (picked?.primitive === moonPointMarker || picked?.primitive === moonPointFrame) {
+						return true;
+					}
 					const pickedBody = bodyMarkers.getPickedBody(picked);
 					const clickedMoon =
 						pickedBody === 'moon' || picked?.primitive === tileset || picked?.tileset === tileset;
 
 					if (clickedMoon && moonCameraFrame && tileset.show) {
+						if (moonOrbitActive && scene.pickPositionSupported) {
+							const worldPosition = scene.pickPosition(position);
+							if (worldPosition) {
+								// Undo the rendered pose to keep the point in the Moon's MOON_ME frame.
+								const local = Matrix4.multiplyByPoint(
+									Matrix4.inverseTransformation(tileset.modelMatrix, new Matrix4()),
+									worldPosition,
+									new Cartesian3()
+								);
+								selectedMoonPoint = {
+									position: local,
+									latitude: (Math.atan2(local.z, Math.hypot(local.x, local.y)) * 180) / Math.PI,
+									longitude: (Math.atan2(local.y, local.x) * 180) / Math.PI
+								};
+								activeViewer.selectedEntity = undefined;
+							}
+							return true;
+						}
 						if (!moonOrbitActive && !flyingToMoon) {
 							camera.cancelFlight();
 							activeViewer.trackedEntity = undefined;
@@ -374,6 +449,7 @@
 					}
 
 					tileset.modelMatrix = moonPose;
+					moonSelection.modelMatrix = moonPose;
 					Matrix4.getTranslation(moonPose, moonCenter);
 					bodyMarkers.setMoon(moonCenter, moonRadius);
 					moonLighting.setUniform('u_moonCenterWC', moonCenter);
@@ -404,6 +480,8 @@
 		});
 
 		globe.imageryLayers.add(cityLightsLayer);
+		const cloudLayer = createCloudLayer(scene, activeViewer.clock.currentTime);
+		activeViewer.creditDisplay.addStaticCredit(cloudLayer.credit);
 
 		scene.highDynamicRange = true;
 		globe.showGroundAtmosphere = true;
@@ -414,9 +492,10 @@
 			threshold: 0.55,
 			radius: 1.25
 		});
-		cityBloom.setExcludedFeatures(bodyMarkers.features);
+		const bodyFeatures = [...bodyMarkers.features, moonPointMarker, moonPointFrame];
+		cityBloom.setExcludedFeatures(bodyFeatures);
 		const markers = createLaunchSiteMarkers(viewer, (features) =>
-			cityBloom.setExcludedFeatures([...features, ...bodyMarkers.features])
+			cityBloom.setExcludedFeatures([...features, ...bodyFeatures])
 		);
 		launchSiteMarkers = markers;
 
@@ -428,9 +507,12 @@
 
 		return () => {
 			disposed = true;
+			activeViewer.creditDisplay.removeStaticCredit(cloudLayer.credit);
+			cloudLayer.destroy();
 			cameraFlight.destroy();
 			smoothZoom.destroy();
 			removeMoonUpdate?.();
+			removeMoonSelection();
 			removeBodyClick();
 			removeSiteLabel();
 			inertialCamera.destroy();
@@ -459,13 +541,15 @@
 		{/if}
 	</div>
 
-	{#if selectedSite}
+	{#if selectedSite || selectedMoonPoint}
 		<aside
 			class="absolute inset-x-4 top-20 z-20 border border-white/40 bg-[#080f0d]/95 p-4 font-sans text-white sm:left-auto sm:w-102"
 			aria-labelledby="site-title"
 		>
 			<header class="flex items-center justify-between gap-4">
-				<span class="font-primary text-xs tracking-widest text-white/70">LAUNCH SITE</span>
+				<span class="font-primary text-xs tracking-widest text-white/70">
+					{selectedMoonPoint ? 'LUNAR SURFACE POINT' : 'LAUNCH SITE'}
+				</span>
 				<button
 					type="button"
 					aria-label="Close"
@@ -475,24 +559,46 @@
 					x
 				</button>
 			</header>
-			<h2 id="site-title" class="mt-2 text-lg">{selectedSite.name}</h2>
+			<h2 id="site-title" class="mt-2 text-lg">
+				{selectedMoonPoint ? 'Selected Moon location' : selectedSite?.name}
+			</h2>
 			<dl class="mt-4 space-y-4 border-t border-white/30 pt-4">
-				<div class="flex items-center justify-between gap-4">
-					<dt class="text-xs text-white/60">SITE</dt>
-					<dd class="text-sm">{entity?.id}</dd>
-				</div>
+				{#if selectedMoonPoint}
+					<div class="flex items-center justify-between gap-4">
+						<dt class="text-xs text-white/60">LATITUDE</dt>
+						<dd class="text-sm">
+							{Math.abs(selectedMoonPoint.latitude).toFixed(3)}°
+							{selectedMoonPoint.latitude < 0 ? 'S' : 'N'}
+						</dd>
+					</div>
+					<div class="flex items-center justify-between gap-4">
+						<dt class="text-xs text-white/60">LONGITUDE</dt>
+						<dd class="text-sm">
+							{Math.abs(selectedMoonPoint.longitude).toFixed(3)}°
+							{selectedMoonPoint.longitude < 0 ? 'W' : 'E'}
+						</dd>
+					</div>
+                    <button class="w-full bg-accent p-2 text-lg font-medium text-black hover:cursor-pointer">
+						Select landing site
+					</button>
+				{:else if selectedSite}
+					<div class="flex items-center justify-between gap-4">
+						<dt class="text-xs text-white/60">SITE</dt>
+						<dd class="text-sm">{entity?.id}</dd>
+					</div>
 
-				<div class="flex items-center justify-between gap-4">
-					<dt class="text-xs text-white/60">COORDINATES</dt>
-					<dd class="text-sm">
-						{selectedSite.latitude.toFixed(3)}°,
-						{selectedSite.longitude.toFixed(3)}°
-					</dd>
-				</div>
+					<div class="flex items-center justify-between gap-4">
+						<dt class="text-xs text-white/60">COORDINATES</dt>
+						<dd class="text-sm">
+							{selectedSite.latitude.toFixed(3)}°,
+							{selectedSite.longitude.toFixed(3)}°
+						</dd>
+					</div>
 
-				<button class="w-full bg-accent p-2 text-lg font-medium text-black hover:cursor-pointer">
-					Select launch site
-				</button>
+					<button class="w-full bg-accent p-2 text-lg font-medium text-black hover:cursor-pointer">
+						Select launch site
+					</button>
+				{/if}
 			</dl>
 		</aside>
 	{/if}
