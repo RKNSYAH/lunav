@@ -1,0 +1,10 @@
+{
+  "name": "lunav",
+  "private": true,
+  "scripts": {
+    "heroku-postbuild": "npm --prefix frontend install && npm --prefix frontend run build"
+  },
+  "engines": {
+    "node": "22.x"
+  }
+}
