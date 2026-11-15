@@ -2,7 +2,8 @@
   "name": "lunav",
   "private": true,
   "scripts": {
-    "heroku-postbuild": "npm --prefix frontend ci --include=dev && npm --prefix frontend run build"
+    "heroku-postbuild": "npm --prefix frontend ci --include=dev && npm --prefix frontend run build",
+    "heroku-cleanup": "node -e \"for (const path of ['frontend/node_modules', 'frontend/.svelte-kit']) require('node:fs').rmSync(path, { recursive: true, force: true })\""
   },
   "engines": {
     "node": "22.x"
