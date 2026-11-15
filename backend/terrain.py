@@ -7,7 +7,7 @@ range, not a guarantee about terrain beyond that range or below DEM resolution.
 
 from dataclasses import dataclass
 from functools import lru_cache
-from math import isfinite
+from math import cos, isfinite, radians
 from pathlib import Path
 
 import numpy as np
@@ -15,9 +15,12 @@ from pyproj import CRS, Transformer
 from pyproj.exceptions import ProjError
 import rasterio
 from rasterio.errors import RasterioError
+from rasterio.windows import Window
 
 
 DEFAULT_DEM_PATH = Path(__file__).resolve().parent / "data" / "moon-trek-lola-south-pole-30m.tif"
+FALLBACK_DEM_PATH = DEFAULT_DEM_PATH.with_name("LDEM_60S_240MPP_ADJ.tiff")
+SLDEM_PATH = DEFAULT_DEM_PATH.with_name("SLDEM2015_128_60S_60N_000_360.JP2")
 MOON_RADIUS_M = 1_737_400.0
 MAX_DISTANCE_M = 120_000.0
 
@@ -45,7 +48,7 @@ def validate_observer(lat, lon, observer_height_m, max_distance_m):
 
 
 class LunarTerrain:
-    """Load the DEM and cache the terrain horizon at each site and azimuth.
+    """Prefer this DEM's valid samples, filling gaps from an optional fallback.
 
     Coordinates are east-positive lunar longitude and planetocentric latitude.
     Azimuth is clockwise from local north, matching site_angle(). Raster values
@@ -53,16 +56,18 @@ class LunarTerrain:
     geodesic. Grid north is deliberately not used as the target bearing.
     """
 
-    def __init__(self, dem_path=DEFAULT_DEM_PATH):
+    def __init__(self, dem_path=DEFAULT_DEM_PATH, *, fallback=None,
+                 windowed=False, elevation_transform=None):
         try:
             with rasterio.open(dem_path) as src:
                 if src.count != 1 or src.crs is None:
                     raise TerrainDataError("A single-band georeferenced lunar elevation DEM is required.")
                 crs = CRS.from_wkt(src.crs.to_wkt())
                 axes = crs.axis_info
-                if not crs.is_projected or not axes or any(
+                geographic = crs.is_geographic and windowed
+                if not geographic and (not crs.is_projected or not axes or any(
                     not np.isclose(axis.unit_conversion_factor, 1.0) for axis in axes
-                ):
+                )):
                     raise TerrainDataError("The lunar DEM must use projected meter coordinates.")
                 ellipsoid = crs.ellipsoid
                 if not (
@@ -73,47 +78,116 @@ class LunarTerrain:
                 unit = src.units[0]
                 if unit and unit.lower() not in {"m", "meter", "meters", "metre", "metres"}:
                     raise TerrainDataError("DEM elevation values must be in meters.")
-                band = src.read(1, masked=True).astype(np.float32)
-                self._heights = band.filled(np.nan) * src.scales[0] + src.offsets[0]
+                self._path = str(dem_path)
+                self._shape = src.shape
+                self._block_shape = src.block_shapes[0]
+                self._scale, self._offset = elevation_transform or (src.scales[0], src.offsets[0])
+                self._heights = None if windowed else self._read_heights(src)
                 self._inverse = ~src.transform
+                self._wrap_longitude = geographic and np.isclose(src.bounds.right - src.bounds.left, 360)
+                self._west = src.bounds.left
                 pixel_size = min(
                     np.hypot(src.transform.a, src.transform.d),
                     np.hypot(src.transform.b, src.transform.e),
                 )
+                if geographic:
+                    # Half the narrowest ground pixel within the latitude band avoids skipping cells.
+                    pixel_size *= radians(1) * MOON_RADIUS_M * cos(radians(
+                        max(abs(src.bounds.bottom), abs(src.bounds.top))
+                    ))
                 if not np.isfinite(pixel_size) or pixel_size <= 0:
                     raise TerrainDataError("The DEM has an invalid pixel size.")
                 self.sample_step_m = float(pixel_size / 2.0)
         except (RasterioError, ProjError, OSError) as exc:
             raise TerrainDataError("The lunar elevation DEM could not be loaded.") from exc
 
-        self._heights.setflags(write=False)
+        if self._heights is not None:
+            self._heights.setflags(write=False)
         self.radius_m = MOON_RADIUS_M
         self._project = Transformer.from_crs(crs.geodetic_crs, crs, always_xy=True)
         self._geod = crs.get_geod()
+        self._fallback = fallback
+        if fallback is not None:
+            # ponytail: oversample coarse terrain; split ray spacing only if profiling warrants it.
+            self.sample_step_m = min(self.sample_step_m, fallback.sample_step_m)
         self._cached_horizon = lru_cache(maxsize=256)(self._compute_horizon)
+        self._cached_block = lru_cache(maxsize=32)(self._read_block)
 
-    def _sample(self, lons, lats):
-        """Return NaN for nodata, non-finite values, or coordinates outside the tile."""
+    def _read_heights(self, src, window=None):
+        band = src.read(1, window=window, masked=True).astype(np.float32)
+        values = band.filled(np.nan) * self._scale + self._offset
+        values[~np.isfinite(values) | (np.abs(values) >= MOON_RADIUS_M)] = np.nan
+        return values
+
+    def _read_block(self, block_row, block_col):
+        height, width = self._block_shape
+        try:
+            with rasterio.open(self._path) as src:
+                values = self._read_heights(src, Window(block_col * width, block_row * height,
+                                                       width, height))
+        except (RasterioError, OSError) as exc:
+            raise TerrainDataError("The lunar elevation DEM could not be read.") from exc
+        values.setflags(write=False)
+        return values
+
+    def _sample_local(self, lons, lats):
+        if self._wrap_longitude:
+            lons = (np.asarray(lons) - self._west) % 360 + self._west
         xs, ys = self._project.transform(lons, lats)
         cols = self._inverse.a * np.asarray(xs) + self._inverse.b * np.asarray(ys) + self._inverse.c
         rows = self._inverse.d * np.asarray(xs) + self._inverse.e * np.asarray(ys) + self._inverse.f
-        height, width = self._heights.shape
+        height, width = self._shape
         inside = (
             np.isfinite(rows) & np.isfinite(cols)
             & (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)
         )
         values = np.full(np.shape(rows), np.nan, dtype=np.float64)
-        values[inside] = self._heights[
-            np.floor(rows[inside]).astype(int), np.floor(cols[inside]).astype(int)
-        ]
-        # Ignore non-physical fill values if the file does not mark them as nodata
-        values[~np.isfinite(values) | (np.abs(values) >= self.radius_m)] = np.nan
+        row, col = np.floor(rows[inside]).astype(int), np.floor(cols[inside]).astype(int)
+        if self._heights is not None:
+            values[inside] = self._heights[row, col]
+        else:
+            block_height, block_width = self._block_shape
+            blocks = np.column_stack((row // block_height, col // block_width))
+            sampled = np.full(row.shape, np.nan)
+            for block_row, block_col in np.unique(blocks, axis=0):
+                selected = (blocks == (block_row, block_col)).all(axis=1)
+                sampled[selected] = self._cached_block(int(block_row), int(block_col))[
+                    row[selected] % block_height, col[selected] % block_width
+                ]
+            values[inside] = sampled
+        return values
+
+    def _sample(self, lons, lats):
+        """Fill missing samples from the fallback; leave unresolved gaps as NaN."""
+        values = self._sample_local(lons, lats)
+        missing = ~np.isfinite(values)
+        if self._fallback is not None and missing.any():
+            values[missing] = self._fallback._sample(
+                np.asarray(lons)[missing], np.asarray(lats)[missing]
+            )
         return values
 
     def elevation_at(self, lat, lon):
         validate_observer(lat, lon, 0.0, MAX_DISTANCE_M)
         value = float(self._sample(np.array([lon]), np.array([lat]))[0])
         return value if isfinite(value) else None
+
+    def surface_properties(self, lat, lon):
+        validate_observer(lat, lon, 0.0, MAX_DISTANCE_M)
+        if self._fallback is not None:
+            if not np.isfinite(self._sample_local(np.array([lon]), np.array([lat]))[0]):
+                return self._fallback.surface_properties(lat, lon)
+        elevation = self.elevation_at(lat, lon)
+        spacing = self.sample_step_m * 2
+        lons, lats, _ = self._geod.fwd(
+            np.full(4, lon), np.full(4, lat), np.array([0, 90, 180, 270]), np.full(4, spacing)
+        )
+        heights = self._sample(lons, lats)
+        slope = None
+        if elevation is not None and np.isfinite(heights).all():
+            gradient = np.hypot(heights[0] - heights[2], heights[1] - heights[3]) / (2 * spacing)
+            slope = float(np.degrees(np.arctan(gradient)))
+        return {"elevation_m": elevation, "slope_deg": slope, "slope_baseline_m": 2 * spacing}
 
     def get_horizon_elevation(
         self, lat, lon, azimuth_deg, observer_height_m=0.0, *, max_distance_m=MAX_DISTANCE_M
@@ -185,8 +259,13 @@ class LunarTerrain:
 
 @lru_cache(maxsize=1)
 def get_terrain():
-    """Load once, closing the raster handle immediately; cached arrays are read-only."""
-    return LunarTerrain()
+    """Prefer polar terrain, then SLDEM's mid-latitudes; no persistent raster handles."""
+    # PDS JP2 label: radius = DN * 0.5 + 1737400; our elevations are DN * 0.5.
+    # https://imbrium.mit.edu/DATA/SLDEM2015/GLOBAL/JP2/SLDEM2015_128_60S_60N_000_360_JP2.LBL
+    fallback = LunarTerrain(SLDEM_PATH, windowed=True, elevation_transform=(0.5, 0.0)) if SLDEM_PATH.exists() else None
+    if FALLBACK_DEM_PATH.exists():
+        fallback = LunarTerrain(FALLBACK_DEM_PATH, fallback=fallback)
+    return LunarTerrain(fallback=fallback)
 
 
 def get_horizon_elevation(

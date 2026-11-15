@@ -2,7 +2,7 @@
 	import '@fontsource/anta';
 	import '@fontsource-variable/sen';
 	import './layout.css';
-	import favicon from '#lib/assets/favicon.svg';
+	import favicon from '#lib/assets/favicon.ico';
 
 	let { children } = $props();
 </script>

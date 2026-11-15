@@ -117,6 +117,17 @@ describe('TimelinePanel playback window', () => {
 		expect(clock.shouldAnimate).toBe(true);
 	});
 
+	it('brings external arrival-time jumps into view while paused in either direction', async () => {
+		const { clock, slider, advanceTo } = await setup();
+		clock.shouldAnimate = false;
+		advanceTo(100);
+		expect(Number(slider.value)).toBe(86400 * 0.9);
+		expect(clock.shouldAnimate).toBe(false);
+		advanceTo(25);
+		expect(Number(slider.value)).toBe(86400 * 0.1);
+		expect(clock.shouldAnimate).toBe(false);
+	});
+
 	it('keeps exactly one clock subscription while scrolling and cleans up on unmount', async () => {
 		const { clock, advanceTo, unmount } = await setup();
 		advanceTo(23);

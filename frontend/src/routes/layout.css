@@ -46,6 +46,17 @@
   inline-size: auto;
 }
 
+.chamfer {
+        clip-path: polygon(
+            0 0,
+            calc(100% - 14px) 0,
+            100% 14px,
+            100% 100%,
+            14px 100%,
+            0 calc(100% - 14px)
+        );
+    }
+
 .map-credits .cesium-credit-delimiter {
   padding-inline: 0.25rem;
 }

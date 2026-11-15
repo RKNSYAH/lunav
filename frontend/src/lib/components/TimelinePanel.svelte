@@ -76,12 +76,14 @@
         speed = Math.abs(clock.multiplier)
         direction = clock.multiplier < 0 ? -1 : 1
 
-        if (followPlayback && playing) {
+        const outsideWindow = currentMilliseconds < startMilliseconds ||
+            currentMilliseconds > startMilliseconds + duration * 1000;
+        if (followPlayback && (playing || outsideWindow)) {
             startMilliseconds = panTimelineStart(
                 startMilliseconds,
                 currentMilliseconds,
                 JulianDate.toDate(clock.startTime).getTime(),
-                direction
+                outsideWindow ? (currentMilliseconds < startMilliseconds ? -1 : 1) : direction
             )
         }
 

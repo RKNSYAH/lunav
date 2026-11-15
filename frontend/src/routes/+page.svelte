@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from 'svelte';
+	import { onMount, untrack, tick } from 'svelte';
 	import {
 		Ion,
 		Viewer,
@@ -30,6 +30,8 @@
 	} from 'cesium';
 	import 'cesium/Build/Cesium/Widgets/widgets.css';
 	import TimelinePanel from '../lib/components/TimelinePanel.svelte';
+	import LaunchWeather from '../lib/components/LaunchWeather.svelte';
+	import LandingAnalysis from '../lib/components/LandingAnalysis.svelte';
 	import { createSelectiveBloom } from '../lib/rendering/selectiveBloom';
 	import {
 		createLaunchSiteMarkers,
@@ -65,16 +67,6 @@
 	let selectedSite = $derived(entity ? launchSites[entity.id] : undefined);
 	let siteLabel = $state<{ x: number; y: number } | null>(null);
 
-	const lroc =  {
-  "lunar_imagery": {
-    "global_lroc_wac_wmts": "https://trek.nasa.gov/tiles/Moon/EQ/LRO_WAC_Mosaic_Global_303ppd_v02/1.0.0/WMTSCapabilities.xml",
-    "south_pole_lroc_nac_wmts": "https://trek.nasa.gov/tiles/Moon/EQ/LRO_NAC_AvgMosaic_SPole855_1mp_EQ/1.0.0/WMTSCapabilities.xml"
-  },
-  "illumination_heatmap_wmts": "https://trek.nasa.gov/tiles/Moon/SP/WAC_POLE_ILL_PCT_SOUTH_100M/1.0.0/WMTSCapabilities.xml",
-  "earth_visibility_heatmap_wmts": "https://trek.nasa.gov/tiles/Moon/SP/ClrAVGVISIB_85S_060M_201608_EARTH_SP/1.0.0/WMTSCapabilities.xml",
-  "lola_elevation_dem_geotiff": "https://trek.nasa.gov/moon/trekarcgis/rest/services/LRO_LOLA_DEM_SPole75_30mp_v04/ImageServer/exportImage?bbox=-61440%2C-61440%2C61440%2C61440&size=4096%2C4096&format=tiff&interpolation=RSP_NearestNeighbor&compression=LZ77&f=image"
-}
-
 	type landingPoint = {
 		position: Cartesian3;
 		latitude: number;
@@ -85,6 +77,31 @@
 
 	let confirmedLaunchSiteId = $state<string | null>(null);
 	let confirmedLandingPoint = $state.raw<landingPoint | null>(null);
+
+	interface FlightOpportunity {
+		liftoff_utc: string;
+		arrival_utc: string;
+		duration_hours: number;
+		coast_seconds: number;
+		tli_delta_v: number;
+		trajectory: [number, number[]][];
+		weather?: unknown;
+	}
+
+	let opportunities = $state.raw<FlightOpportunity[]>([]);
+	let opportunitiesOpen = $state(false);
+	let loadingOpportunities = $state(false);
+	let flightError = $state<string | null>(null);
+	let selectedOpportunity = $state.raw<FlightOpportunity | null>(null);
+	let analysisOpen = $state(false);
+	let analysisArrivalEt = $state<number | null>(null);
+	let surfaceStayHours = $state(120);
+	let alternativeLandingPoint = $state.raw<landingPoint | null>(null);
+	let pickingAlternative = $state(false);
+	let analysisTrigger = $state<HTMLButtonElement | undefined>();
+	let flightRequest: AbortController | undefined;
+	let flightEntity: Entity | undefined;
+	let ensureMoonTime: ((time: JulianDate) => Promise<void>) | undefined;
 
 	let navigating = $state<boolean>(false);
 	let moonReady = $state<boolean>(false);
@@ -117,6 +134,25 @@
 		}
 	}
 
+	function compareLandingPoint(point: { latitude: number; longitude: number; position?: Cartesian3 }) {
+		const lat = point.latitude * Math.PI / 180;
+		const lon = point.longitude * Math.PI / 180;
+		alternativeLandingPoint = {
+			...point,
+			position: point.position ?? new Cartesian3(1_737_400 * Math.cos(lat) * Math.cos(lon),
+				1_737_400 * Math.cos(lat) * Math.sin(lon), 1_737_400 * Math.sin(lat))
+		};
+		pickingAlternative = false;
+		closeSitePopup();
+		analysisOpen = true;
+	}
+
+	async function closeAnalysis() {
+		analysisOpen = false;
+		await tick();
+		analysisTrigger?.focus();
+	}
+
 	function closeSitePopup() {
 		selectedMoonPoint = null;
 		if (viewer) viewer.selectedEntity = undefined;
@@ -131,6 +167,104 @@
 			launchSites = await response.json();
 		} catch (error) {
 			console.error('Error fetching launch sites:', error);
+		}
+	}
+
+	async function getFlightOpportunities() {
+		if (!confirmedLaunchSiteId || !confirmedLandingPoint) return;
+		flightRequest?.abort();
+		const request = (flightRequest = new AbortController());
+		opportunities = [];
+		selectedOpportunity = null;
+		analysisOpen = false;
+		analysisArrivalEt = null;
+		alternativeLandingPoint = null;
+		pickingAlternative = false;
+		if (flightEntity) viewer?.entities.remove(flightEntity);
+		flightEntity = undefined;
+		flightError = null;
+		opportunitiesOpen = true;
+		loadingOpportunities = true;
+		try {
+			const response = await fetch(API_URL + '/flight_opportunities', {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					launch_site_id: confirmedLaunchSiteId,
+					landing_site: [confirmedLandingPoint.latitude, confirmedLandingPoint.longitude]
+				}),
+				signal: request.signal
+			});
+			if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
+			const data = await response.json();
+			if (
+				!Array.isArray(data.opportunities) ||
+				!data.opportunities.every((item: FlightOpportunity) =>
+					item && typeof item.liftoff_utc === 'string' && typeof item.arrival_utc === 'string' &&
+					Number.isFinite(item.duration_hours) && Number.isFinite(item.coast_seconds) &&
+					Number.isFinite(item.tli_delta_v) && Array.isArray(item.trajectory)
+				)
+			) throw new Error('Invalid opportunities response');
+			if (!request.signal.aborted) opportunities = data.opportunities;
+		} catch {
+			if (!request.signal.aborted) flightError = 'Flight opportunities could not be loaded. Try again.';
+		} finally {
+			if (!request.signal.aborted) loadingOpportunities = false;
+		}
+	}
+
+	async function selectOpportunity(opportunity: FlightOpportunity) {
+		if (!viewer || !ensureMoonTime) return;
+		const activeViewer = viewer;
+		selectedOpportunity = opportunity;
+		flightError = null;
+		try {
+			const stop = JulianDate.fromIso8601(
+				opportunity.arrival_utc.endsWith('Z')
+					? opportunity.arrival_utc
+					: `${opportunity.arrival_utc}Z`
+			);
+			const points = opportunity.trajectory;
+			if (points.length < 2) throw new Error('Missing flight samples');
+			const arrivalEt = points[points.length - 1][0];
+			const position = new SampledPositionProperty(ReferenceFrame.INERTIAL);
+			for (const [et, state] of points) {
+				if (!Number.isFinite(et) || state.length < 3 || !state.slice(0, 3).every(Number.isFinite)) {
+					throw new Error('Invalid flight sample');
+				}
+				// ponytail: ET offsets anchored to UTC arrival; per-sample UTC for sub-ms accuracy.
+				position.addSample(
+					JulianDate.addSeconds(stop, et - arrivalEt, new JulianDate()),
+					new Cartesian3(state[0] * 1000, state[1] * 1000, state[2] * 1000)
+				);
+			}
+			const trailTime = arrivalEt - points[0][0];
+			const start = JulianDate.addSeconds(stop, -trailTime, new JulianDate());
+			await ensureMoonTime(stop);
+			if (selectedOpportunity !== opportunity || flightRequest?.signal.aborted) return;
+			if (flightEntity) activeViewer.entities.remove(flightEntity);
+			flightEntity = activeViewer.entities.add({
+				id: 'flightTrajectory',
+				position,
+				availability: new TimeIntervalCollection([new TimeInterval({ start, stop })]),
+				path: {
+					leadTime: 0,
+					trailTime,
+					resolution: 600,
+					width: 2,
+					material: createFadingTrailMaterial(SELECTED_COLOR, 0.45)
+				}
+			});
+			activeViewer.clock.shouldAnimate = false;
+			activeViewer.clock.currentTime = JulianDate.clone(stop);
+			activeViewer.clock.onTick.raiseEvent(activeViewer.clock);
+			activeViewer.scene.requestRender();
+			analysisArrivalEt = arrivalEt;
+			analysisOpen = true;
+		} catch {
+			if (selectedOpportunity === opportunity && !flightRequest?.signal.aborted) {
+				flightError = 'Flight path could not be displayed. Try selecting it again.';
+			}
 		}
 	}
 
@@ -226,12 +360,19 @@
 			color: BRACKET_COLOR,
 			eyeOffset: new Cartesian3(0, 0, -10)
 		});
+		const alternativeMarker = moonSelection.add({
+			show: false, position: Cartesian3.ZERO, image: FRAME_ICON,
+			width: 24, height: 24, color: BRACKET_COLOR, eyeOffset: new Cartesian3(0, 0, -10)
+		});
 		const removeMoonSelection = scene.preRender.addEventListener(() => {
-			moonPointMarker.show = moonOrbitActive && selectedMoonPoint !== null;
+			const point = selectedMoonPoint ?? confirmedLandingPoint;
+			moonPointMarker.show = moonOrbitActive && point !== null;
 			moonPointFrame.show = moonPointMarker.show;
-			if (!selectedMoonPoint) return;
-			moonPointMarker.position = selectedMoonPoint.position;
-			moonPointFrame.position = selectedMoonPoint.position;
+			alternativeMarker.show = moonOrbitActive && alternativeLandingPoint !== null;
+			if (alternativeLandingPoint) alternativeMarker.position = alternativeLandingPoint.position;
+			if (!point) return;
+			moonPointMarker.position = point.position;
+			moonPointFrame.position = point.position;
 		});
 		let removeMoonUpdate: (() => void) | undefined;
 		let selectPickedMoon:
@@ -461,7 +602,7 @@
 				};
 
 				selectPickedMoon = (picked, position) => {
-					if (picked?.primitive === moonPointMarker || picked?.primitive === moonPointFrame) {
+					if (picked?.primitive === moonPointMarker || picked?.primitive === moonPointFrame || picked?.primitive === alternativeMarker) {
 						return true;
 					}
 					const pickedBody = bodyMarkers.getPickedBody(picked);
@@ -495,59 +636,64 @@
 					return false;
 				};
 
-				let loadingNext = false;
+				let loadingNext: Promise<void> | undefined;
 				let retryAt = 0;
 				const prefetchLead = 7 * 24 * 3600; // 7 days in seconds
 
-				async function loadNextMoonPositions() {
-					if (loadingNext || disposed) return;
-					loadingNext = true;
-					try {
-						const batch = await getMoonPositions(nextEt);
-						if (disposed) return;
-						if (!batch) {
-							console.error('Failed to fetch next Moon positions');
-							return;
+				function loadNextMoonPositions(): Promise<void> {
+					if (disposed) return Promise.resolve();
+					if (loadingNext) return loadingNext;
+					loadingNext = (async () => {
+						try {
+							const batch = await getMoonPositions(nextEt);
+							if (disposed) return;
+							if (!batch) throw new Error('Failed to fetch next Moon positions');
+
+							const additions = batch.samples.filter((sample) =>
+								JulianDate.greaterThan(sample.time, stop)
+							);
+
+							if (!additions.length || batch.nextEt <= nextEt) {
+								throw new Error('Moon batch did not extend the loaded range');
+							}
+
+							const newStop = additions[additions.length - 1].time;
+
+							await Transforms.preloadIcrfFixed(new TimeInterval({ start: stop, stop: newStop }));
+							if (disposed) return;
+
+							for (const sample of additions) {
+								samples.push(sample);
+								orbitPosition.addSample(sample.time, sample.position);
+							}
+
+							orbitEntity.availability = new TimeIntervalCollection([
+								new TimeInterval({ start, stop: newStop })
+							]);
+
+							activeViewer.clock.stopTime = JulianDate.clone(newStop);
+							stop = newStop;
+							nextEt = batch.nextEt;
+						} catch (error) {
+							console.error('Error loading next Moon positions:', error);
+							retryAt = Date.now() + 5000; // Retry after 5 seconds
+							throw error;
+						} finally {
+							loadingNext = undefined;
 						}
-
-						const additions = batch.samples.filter((sample) =>
-							JulianDate.greaterThan(sample.time, stop)
-						);
-
-						if (!additions.length || batch.nextEt <= nextEt) {
-							throw new Error('Moon batch did not extend the loaded range');
-						}
-
-						const newStop = additions[additions.length - 1].time;
-
-						await Transforms.preloadIcrfFixed(new TimeInterval({ start: stop, stop: newStop }));
-						if (disposed) return;
-
-						for (const sample of additions) {
-							samples.push(sample);
-							orbitPosition.addSample(sample.time, sample.position);
-						}
-
-						orbitEntity.availability = new TimeIntervalCollection([
-							new TimeInterval({ start, stop: newStop })
-						]);
-
-						activeViewer.clock.stopTime = JulianDate.clone(newStop);
-						stop = newStop;
-						nextEt = batch.nextEt;
-					} catch (error) {
-						console.error('Error loading next Moon positions:', error);
-						retryAt = Date.now() + 5000; // Retry after 5 seconds
-					} finally {
-						loadingNext = false;
-					}
+					})();
+					return loadingNext;
 				}
+
+				ensureMoonTime = async (time) => {
+					while (!disposed && JulianDate.greaterThan(time, stop)) await loadNextMoonPositions();
+				};
 
 				removeMoonUpdate = scene.preUpdate.addEventListener((_scene, time) => {
 					if (!disposed && !loadingNext && Date.now() >= retryAt) {
 						const timeSeconds = JulianDate.secondsDifference(time, stop);
 						if (timeSeconds > -prefetchLead) {
-							void loadNextMoonPositions();
+							void loadNextMoonPositions().catch(() => {});
 						}
 					}
 					moonPose = getMoonPose(time, samples);
@@ -606,7 +752,7 @@
 			threshold: 0.55,
 			radius: 1.25
 		});
-		const bodyFeatures = [...bodyMarkers.features, moonPointMarker, moonPointFrame];
+		const bodyFeatures = [...bodyMarkers.features, moonPointMarker, moonPointFrame, alternativeMarker];
 		cityBloom.setExcludedFeatures(bodyFeatures);
 		const markers = createLaunchSiteMarkers(viewer, (features) =>
 			cityBloom.setExcludedFeatures([...features, ...bodyFeatures])
@@ -621,6 +767,8 @@
 
 		return () => {
 			disposed = true;
+			flightRequest?.abort();
+			ensureMoonTime = undefined;
 			moonReady = false;
 			flyToEarth = undefined;
 			flyToMoon = undefined;
@@ -643,6 +791,12 @@
 	$effect(() => {
 		launchSiteMarkers?.setSites(launchSites);
 	});
+
+	$effect(() => {
+		if (confirmedLaunchSiteId && confirmedLandingPoint) {
+			untrack(() => void getFlightOpportunities());
+		}
+	});
 </script>
 
 <div class="relative h-dvh w-full">
@@ -660,11 +814,11 @@
 	</div>
 
 	<div class="pointer-events-none absolute inset-x-4 top-20 z-20 flex flex-col items-end gap-4">
-		{#if confirmedLaunchSiteId || confirmedLandingPoint}
+		{#if (confirmedLaunchSiteId || confirmedLandingPoint) && !analysisOpen}
 			<div
 				role="status"
 				aria-atomic="true"
-				class="max-w-full self-start bg-[#080f0d]/95 p-3 text-sm text-white sm:max-w-102"
+				class="max-w-full self-start border border-outline bg-[#080f0d]/95 p-3 text-sm text-white sm:max-w-102"
 			>
 				{#if confirmedLaunchSiteId && confirmedLandingPoint}
 					<p>Launch: {launchSites[confirmedLaunchSiteId]?.name ?? confirmedLaunchSiteId}</p>
@@ -679,13 +833,30 @@
 				{/if}
 			</div>
 		{/if}
+		{#if analysisArrivalEt !== null && !analysisOpen}
+			<button bind:this={analysisTrigger} type="button" onclick={() => (analysisOpen = true)} class="pointer-events-auto min-h-11 border border-white/60 bg-surface px-3 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-accent">Landing analysis</button>
+		{/if}
+		{#if pickingAlternative}
+			<div class="pointer-events-auto border border-white/60 bg-surface p-3 text-sm text-foreground"><p>Choose site B on the Moon. Site A and its flight will stay unchanged.</p><button type="button" class="min-h-11 underline focus-visible:outline-2 focus-visible:outline-accent" onclick={() => { pickingAlternative = false; closeSitePopup(); analysisOpen = true; }}>Cancel alternative selection</button></div>
+		{/if}
+		{#if confirmedLaunchSiteId && confirmedLandingPoint && (!opportunitiesOpen || analysisOpen)}
+			<button
+				type="button"
+				onclick={() => { opportunitiesOpen = true; analysisOpen = false; }}
+				class="pointer-events-auto min-h-11 border border-white/40 bg-surface px-3 text-sm text-foreground focus-visible:outline-2 focus-visible:outline-accent"
+			>
+				Flight opportunities
+			</button>
+		{/if}
 		{#if selectedSite || selectedMoonPoint}
 			<aside
-				class="pointer-events-auto w-full border border-white/40 bg-[#080f0d]/95 p-4 font-sans text-white sm:w-102"
-				aria-labelledby="site-title"
-			>
-				<header class="flex items-center justify-between gap-4">
-					<span class="font-primary text-xs tracking-widest text-white/70">
+    class="pointer-events-auto w-full bg-white/40 p-px font-sans text-white sm:w-102 chamfer"
+    aria-labelledby="site-title"
+>
+<div class="chamfer bg-[#080f0d]/95 p-4 backdrop-blur-md">
+
+	<header class="flex items-center justify-between gap-4">
+		<span class="font-primary text-xs tracking-widest text-white/70">
 						{selectedMoonPoint ? 'LUNAR SURFACE POINT' : 'LAUNCH SITE'}
 					</span>
 					<button
@@ -718,11 +889,11 @@
 						</div>
 						<button
 							type="button"
-							onclick={confirmLandingPoint}
+							onclick={() => { if (pickingAlternative && selectedMoonPoint) compareLandingPoint(selectedMoonPoint); else confirmLandingPoint(); }}
 							disabled={navigating}
 							class="min-h-11 w-full bg-accent p-2 text-lg font-medium text-black hover:cursor-pointer focus-visible:outline-2 focus-visible:outline-emerald-300 disabled:cursor-not-allowed disabled:opacity-50"
 						>
-							Select landing site
+							{pickingAlternative ? 'Compare this site' : 'Select landing site'}
 						</button>
 					{:else if selectedSite}
 						<div class="flex items-center justify-between gap-4">
@@ -747,12 +918,81 @@
 							Select launch site
 						</button>
 						{#if !confirmedLandingPoint && !moonReady}
-							<p role="status" class="text-sm text-white">
+						<p role="status" class="text-sm text-white">
 								{moonError ?? 'Moon view is not ready yet.'}
 							</p>
 						{/if}
 					{/if}
 				</dl>
+			</div>
+			</aside>
+			{:else if analysisOpen && confirmedLandingPoint && analysisArrivalEt !== null}
+			<LandingAnalysis site={confirmedLandingPoint} alternative={alternativeLandingPoint} arrivalEt={analysisArrivalEt} bind:duration={surfaceStayHours} apiUrl={API_URL} onclose={closeAnalysis} oncompare={compareLandingPoint} onpickalternative={() => { pickingAlternative = true; analysisOpen = false; flyToMoon?.(); }} />
+		{:else if opportunitiesOpen && confirmedLaunchSiteId && confirmedLandingPoint && !pickingAlternative}
+			<aside
+				aria-labelledby="opportunities-title"
+				class="pointer-events-auto flex max-h-[calc(100dvh-25rem)] w-full flex-col border border-white/40 bg-surface p-4 text-foreground sm:w-102 lg:max-h-[calc(100dvh-16rem)] lg:-translate-x-8 lg:-translate-y-8"
+			>
+				<header class="flex shrink-0 items-center justify-between gap-4">
+					<h2 id="opportunities-title" class="text-lg">Flight opportunities</h2>
+					<button
+						type="button"
+						aria-label="Close flight opportunities"
+						onclick={() => (opportunitiesOpen = false)}
+						class="min-h-11 min-w-11 cursor-pointer text-2xl focus-visible:outline-2 focus-visible:outline-accent"
+					>
+						x
+					</button>
+				</header>
+				<div class="opportunities-scroll min-h-0 overflow-y-auto overscroll-contain p-1 text-sm">
+					{#if loadingOpportunities}
+						<p role="status">Searching for flight opportunities and launch weather…</p>
+					{:else}
+						{#if flightError}
+							<p role="alert">{flightError}</p>
+							{#if !opportunities.length}
+								<button
+									type="button"
+									onclick={getFlightOpportunities}
+									class="mt-2 min-h-11 border border-white/40 px-3 focus-visible:outline-2 focus-visible:outline-accent"
+								>
+									Retry search
+								</button>
+							{/if}
+						{:else if !opportunities.length}
+							<p role="status">No feasible flights found for these sites. Choose a different site.</p>
+						{/if}
+						{#if opportunities.length}
+							<p class="mb-3">
+								Choose a flight to view its path at arrival.
+							</p>
+							<ul class="space-y-2">
+								{#each opportunities as opportunity, index}
+									<li>
+										<button
+											type="button"
+											aria-pressed={selectedOpportunity === opportunity}
+											onclick={() => selectOpportunity(opportunity)}
+											class="min-h-11 w-full cursor-pointer border border-white/40 p-3 text-left hover:border-accent focus-visible:outline-2 focus-visible:outline-accent aria-pressed:border-accent"
+										>
+											<span class="block font-medium">
+												Flight {index + 1}
+												{#if selectedOpportunity === opportunity}<span aria-hidden="true"> (selected)</span>{/if}
+											</span>
+											<span class="block">Departure: {opportunity.liftoff_utc.replace('T', ' ')} UTC</span>
+											<span class="block">Arrival: {opportunity.arrival_utc.replace('T', ' ')} UTC</span>
+											<span class="block">
+												{opportunity.duration_hours} h transfer · {opportunity.coast_seconds / 60} min coast ·
+												Δv {opportunity.tli_delta_v.toFixed(3)} km/s
+											</span>
+											<LaunchWeather weather={opportunity.weather} />
+										</button>
+									</li>
+								{/each}
+							</ul>
+						{/if}
+					{/if}
+				</div>
 			</aside>
 		{/if}
 	</div>
@@ -779,3 +1019,19 @@
 		</div>
 	{/if}
 </div>
+
+<style>
+	.opportunities-scroll {
+		--scrollbar-thumb: color-mix(in srgb, var(--color-foreground) 50%, var(--color-surface));
+		--scrollbar-track: var(--color-surface);
+		color-scheme: dark;
+		scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+		scrollbar-width: thin;
+	}
+
+	@media (prefers-contrast: more) {
+		.opportunities-scroll {
+			--scrollbar-thumb: var(--color-foreground);
+		}
+	}
+</style>

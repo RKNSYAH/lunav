@@ -1,13 +1,13 @@
 import { Cartesian2, Color, Event as CesiumEvent, type JulianDate } from 'cesium';
 
-export function createFadingTrailMaterial() {
+export function createFadingTrailMaterial(color = Color.WHITE, minimumAlpha = 0) {
 	const uniforms = {
-		fadeInColor: Color.WHITE.withAlpha(0.7),
-		fadeOutColor: Color.WHITE.withAlpha(0),
+		fadeInColor: color.withAlpha(0.7),
+		fadeOutColor: color.withAlpha(minimumAlpha),
 		maximumDistance: 0.85,
 		repeat: false,
 		fadeDirection: { x: true, y: false },
-		// Path coordinates run from the oldest position (0) to the Moon (1).
+		// Path coordinates run from the oldest position (0) to the newest (1).
 		time: new Cartesian2(1, 0)
 	};
 

@@ -52,12 +52,25 @@ class LunarEndpointTests(unittest.TestCase):
         convert.assert_called_once()
         orientation.assert_called_once_with(123)
 
-    def test_all_flight_opportunities(self):
-        candidates = [{"feasibility": "infeasible"}, {"feasibility": "feasible"}]
+    def test_feasible_flight_opportunities(self):
+        candidates = [{"feasibility": "infeasible"}, {
+            "feasibility": "feasible", "liftoff_utc": "2026-11-15T12:00:00.0"
+        }]
+        weather = {candidates[1]["liftoff_utc"]: {"status": "not_assessed"}}
         with patch("main.find_flight_opportunities", return_value=candidates) as search:
-            response = self.client.post("/flight_opportunities", json=self.flight_request)
-        self.assertEqual(response.json(), {"opportunities": candidates})
-        search.assert_called_once_with(self.launch_site_id, (10.0, 20.0), main.mission_profile)
+            with patch("main.get_launch_weather", return_value=weather) as forecast:
+                response = self.client.post("/flight_opportunities", json=self.flight_request)
+        self.assertEqual(response.json(), {
+            "opportunities": [{**candidates[1], "weather": {"status": "not_assessed"}}],
+            "diagnostics": {},
+        })
+        site = main.ls.launch_sites[self.launch_site_id]
+        forecast.assert_called_once_with(
+            [candidates[1]["liftoff_utc"]], site["latitude"], site["longitude"]
+        )
+        search.assert_called_once_with(
+            self.launch_site_id, (10.0, 20.0), main.mission_profile, diagnostics={}
+        )
 
     def test_closest_opportunity_is_earliest_feasible(self):
         candidates = [

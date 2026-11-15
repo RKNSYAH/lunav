@@ -39,4 +39,13 @@ describe('fading trail material', () => {
 		expect(material.equals(material)).toBe(true);
 		expect(material.equals(createFadingTrailMaterial())).toBe(false);
 	});
+
+	it('keeps the entire flight trail visible in its own color without changing the shared color', () => {
+		const color = Color.fromCssColorString('#55efb2');
+		const uniforms = createFadingTrailMaterial(color, 0.45).getValue();
+
+		expect(uniforms.fadeInColor).toEqual(color.withAlpha(0.7));
+		expect(uniforms.fadeOutColor).toEqual(color.withAlpha(0.45));
+		expect(color.alpha).toBe(1);
+	});
 });

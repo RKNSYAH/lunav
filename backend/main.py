@@ -13,7 +13,7 @@ from lunar_engine import (
 from pathlib import Path
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import JSONResponse, FileResponse, Response
 from pydantic import BaseModel, Field
 import launch_sites as ls
 import requests
@@ -22,11 +22,18 @@ from spiceypy.utils.exceptions import SpiceyError
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from threading import Lock
-from typing import Annotated
+from typing import Annotated, Literal
 from terrain import MAX_DISTANCE_M, TerrainDataError
+from weather import get_launch_weather
+from landing_analysis import analyze_landing_site, region_map
+import shapefile
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend" / "build"
 mission_profile = {
+        "launch": {
+            # ponytail: simulation headings; use site-cleared azimuths for operational planning.
+            "headings_deg": [70, 90, 110],
+        },
         "search": {
             "days": 30,
             "step_minutes": 30,
@@ -71,17 +78,32 @@ class VisibilityQuery(BaseModel):
     )
 
 
+class LandingAnalysisRequest(BaseModel):
+    lat: Latitude
+    lon: Longitude
+    et: EphemerisTime
+    duration_hours: int = Field(default=120, ge=1, le=336)
+
+
+class LandingMapQuery(BaseModel):
+    lat: Latitude = 0
+    lon: Longitude = 0
+    layer: Literal["hydrogen", "geology"]
+
+
 def starting_et(et: float | None) -> float:
     if et is not None:
         return et
     return spice.str2et(datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f UTC"))
 
 
-def search_flight_opportunities(req: FlightOpportunityRequest):
+def search_flight_opportunities(req: FlightOpportunityRequest, diagnostics=None):
     if req.launch_site_id not in ls.launch_sites:
         raise HTTPException(status_code=404, detail="Launch site not found.")
     with spice_lock:
-        return find_flight_opportunities(req.launch_site_id, req.landing_site, mission_profile)
+        return find_flight_opportunities(
+            req.launch_site_id, req.landing_site, mission_profile, diagnostics=diagnostics
+        )
 
 
 @asynccontextmanager
@@ -150,13 +172,17 @@ def get_moon_position(
 
 @app.post("/flight_opportunities")
 def flight_opportunities(req: FlightOpportunityRequest):
-    """Return all engine candidates, including their feasibility flags."""
+    """Return feasible simulation candidates and counts by first rejection reason."""
 
-    opportunities = search_flight_opportunities(req)
+    diagnostics = {}
+    opportunities = search_flight_opportunities(req, diagnostics)
 
     feasible = [item for item in opportunities if item["feasibility"] == "feasible"]
+    latitude, longitude = retrieve_launch_site_coordinates(req.launch_site_id)
+    weather = get_launch_weather([item["liftoff_utc"] for item in feasible], latitude, longitude)
+    feasible = [{**item, "weather": weather[item["liftoff_utc"]]} for item in feasible]
 
-    return {"opportunities": feasible}
+    return {"opportunities": feasible, "diagnostics": diagnostics}
 
 @app.post("/flight_trajectory")
 def flight_trajectory(req: FlightTrajectoryRequest):
@@ -208,6 +234,22 @@ def sunlight(params: Annotated[VisibilityQuery, Query()]):
     """Check direct Sun-centre visibility, not partial sunlight, eclipses or irradiance."""
     with spice_lock:
         return check_sunlight(**params.model_dump())
+
+@app.post("/landing_analysis")
+def landing_analysis(params: LandingAnalysisRequest):
+    """Estimate a surface stay from an assumed landing ET, independently of descent."""
+    with spice_lock:
+        return analyze_landing_site(**params.model_dump())
+
+
+@app.get("/landing_map")
+def landing_map(params: Annotated[LandingMapQuery, Query()]):
+    try:
+        content = region_map(**params.model_dump())
+    except (OSError, ValueError, shapefile.ShapefileException) as exc:
+        raise HTTPException(status_code=503, detail="Regional map dataset unavailable.") from exc
+    return Response(content, media_type="image/png", headers={"Cache-Control": "public, max-age=3600"})
+
 
 @app.get("/", include_in_schema=False)
 async def serve_index():
