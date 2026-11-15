@@ -10,9 +10,10 @@ from lunar_engine import (
     check_earth_visibility,
     check_sunlight,
 )
+from pathlib import Path
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
 from pydantic import BaseModel, Field
 import launch_sites as ls
 import requests
@@ -24,6 +25,7 @@ from threading import Lock
 from typing import Annotated
 from terrain import MAX_DISTANCE_M, TerrainDataError
 
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend" / "build"
 mission_profile = {
         "search": {
             "days": 30,
@@ -149,18 +151,12 @@ def get_moon_position(
 @app.post("/flight_opportunities")
 def flight_opportunities(req: FlightOpportunityRequest):
     """Return all engine candidates, including their feasibility flags."""
-    return {"opportunities": search_flight_opportunities(req)}
 
-
-@app.post("/closest_flight_opportunity")
-def closest_flight_opportunity(req: FlightOpportunityRequest):
-    """Return the earliest feasible liftoff in the search horizon."""
     opportunities = search_flight_opportunities(req)
-    feasible = [item for item in opportunities if item["feasibility"] == "feasible"]
-    if not feasible:
-        raise HTTPException(status_code=404, detail="No feasible flight opportunity found.")
-    return min(feasible, key=lambda item: item["liftoff_utc"])
 
+    feasible = [item for item in opportunities if item["feasibility"] == "feasible"]
+
+    return {"opportunities": feasible}
 
 @app.post("/flight_trajectory")
 def flight_trajectory(req: FlightTrajectoryRequest):
@@ -212,3 +208,36 @@ def sunlight(params: Annotated[VisibilityQuery, Query()]):
     """Check direct Sun-centre visibility, not partial sunlight, eclipses or irradiance."""
     with spice_lock:
         return check_sunlight(**params.model_dump())
+
+@app.get("/", include_in_schema=False)
+async def serve_index():
+    index = FRONTEND_DIR / "index.html"
+
+    if index.is_file():
+        return FileResponse(index)
+
+    return FileResponse(FRONTEND_DIR / "200.html")
+
+
+@app.get("/{path:path}", include_in_schema=False)
+async def serve_frontend(path: str):
+    requested = (FRONTEND_DIR / path).resolve()
+
+    if (
+        requested.is_relative_to(FRONTEND_DIR.resolve())
+        and requested.is_file()
+    ):
+        return FileResponse(requested)
+
+    if path.startswith("api/"):
+        raise HTTPException(status_code=404)
+
+    fallback = FRONTEND_DIR / "200.html"
+
+    if fallback.is_file():
+        return FileResponse(fallback)
+
+    raise HTTPException(
+        status_code=404,
+        detail="Frontend build not found"
+    )
