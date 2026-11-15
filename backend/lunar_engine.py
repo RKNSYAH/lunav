@@ -8,8 +8,7 @@ import requests as req
 import terrain
 from pathlib import Path
 
-KERNEL_DIR = Path(__file__).resolve().parent
-
+KERNEL_DIR = Path(__file__).resolve().parent / "kernel"
 KERNELS_TO_LOAD = [
     "lsk/naif0012.tls",
     "pck/pck00011.tpc",
