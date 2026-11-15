@@ -6,12 +6,30 @@ import spiceypy as spice
 import numpy as np
 import requests as req
 import terrain
+from pathlib import Path
+
+KERNEL_DIR = Path(__file__).resolve().parent
 
 KERNELS_TO_LOAD = [
-    "kernel/lunav_geometry.tm",
-    "kernel/lsk/naif0012.tls",
-    "kernel/pck/gm_de440.tpc"
-    ]
+    "lsk/naif0012.tls",
+    "pck/pck00011.tpc",
+    "pck/gm_de440.tpc",
+    "fk/moon_de440_250416.tf",
+    "pck/moon_pa_de440_200625.bpc",
+    "spk/de440s.bsp",
+]
+
+def initialize_spice_kernels():
+    """Load SPICE kernels for lunar navigation calculations."""
+    for kernel in KERNELS_TO_LOAD:
+        kernel_path = KERNEL_DIR / kernel
+
+        if not kernel_path.is_file():
+            raise FileNotFoundError(
+                f"SPICE kernel not found: {kernel_path}"
+            )
+
+        spice.furnsh(str(kernel_path))
 
 def solve_lambert(earth_gm_km3_s2, departure_position_km, approach_j2000_km, tof_seconds):
     return izzo2015(earth_gm_km3_s2, departure_position_km, approach_j2000_km, tof_seconds)
@@ -398,7 +416,6 @@ def get_moon_orientation(et):
 
     return rotations
 
-
 def get_moon_positions(et):
     """Return 721 hourly Moon position samples over 30 days.
 
@@ -419,7 +436,3 @@ def get_moon_positions(et):
 
     return positions
 
-def initialize_spice_kernels():
-    """Load the necessary SPICE kernels for lunar navigation calculations."""
-    for kernel in KERNELS_TO_LOAD:
-        spice.furnsh(kernel)
