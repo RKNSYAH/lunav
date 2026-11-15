@@ -21,17 +21,6 @@ DEFAULT_DEM_PATH = Path(__file__).resolve().parent / "data" / "moon-trek-lola-so
 MOON_RADIUS_M = 1_737_400.0
 MAX_DISTANCE_M = 120_000.0
 
-
-LROC = {
-  "lunar_imagery": {
-    "global_lroc_wac_wmts": "https://trek.nasa.gov/tiles/Moon/EQ/LRO_WAC_Mosaic_Global_303ppd_v02/1.0.0/WMTSCapabilities.xml",
-    "south_pole_lroc_nac_wmts": "https://trek.nasa.gov/tiles/Moon/EQ/LRO_NAC_AvgMosaic_SPole855_1mp_EQ/1.0.0/WMTSCapabilities.xml"
-  },
-  "illumination_heatmap_wmts": "https://trek.nasa.gov/tiles/Moon/SP/WAC_POLE_ILL_PCT_SOUTH_100M/1.0.0/WMTSCapabilities.xml",
-  "earth_visibility_heatmap_wmts": "https://trek.nasa.gov/tiles/Moon/SP/ClrAVGVISIB_85S_060M_201608_EARTH_SP/1.0.0/WMTSCapabilities.xml",
-  "lola_elevation_dem_geotiff": "https://trek.nasa.gov/moon/trekarcgis/rest/services/LRO_LOLA_DEM_SPole75_30mp_v04/ImageServer/exportImage?bbox=-61440%2C-61440%2C61440%2C61440&size=4096%2C4096&format=tiff&interpolation=RSP_NearestNeighbor&compression=LZ77&f=image"
-}
-
 class TerrainDataError(RuntimeError):
     """The configured DEM cannot be used for lunar terrain calculations."""
 

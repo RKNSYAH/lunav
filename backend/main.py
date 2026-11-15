@@ -120,7 +120,6 @@ async def health_check():
 async def get_launch_sites():
     return ls.launch_sites
 
-
 @app.get("/launch_site_coordinates/{launch_site_id}")
 def launch_site_coordinates(launch_site_id: str):
     try:
@@ -144,19 +143,8 @@ def get_moon_position(
     return {
         "positions": positions,
         "orientation": orientation,
+        "next_et": start + 30 * 24 * 3600,
     }
-
-
-@app.get("/moon_orientation")
-def moon_orientation(
-    et: Annotated[float | None, Query(
-        allow_inf_nan=False, description="Start time in seconds past J2000 (ET); defaults to now."
-    )] = None,
-):
-    """Return 30 days of hourly MOON_ME-to-J2000 rotation matrices."""
-    with spice_lock:
-        return {"orientation": get_moon_orientation(starting_et(et))}
-
 
 @app.post("/flight_opportunities")
 def flight_opportunities(req: FlightOpportunityRequest):

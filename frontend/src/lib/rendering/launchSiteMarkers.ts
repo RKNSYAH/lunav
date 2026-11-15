@@ -3,6 +3,7 @@ import {
 	Cartesian3,
 	Color,
 	ConstantPositionProperty,
+	DistanceDisplayCondition,
 	EllipsoidalOccluder,
 	HeightReference,
 	SceneMode,
@@ -25,6 +26,7 @@ export const FRAME_ICON = '/icons/crop_free_24dp_E3E3E3_FILL0_wght400_GRAD0_opsz
 const NORMAL_COLOR = Color.WHITE;
 export const SELECTED_COLOR = Color.fromCssColorString('#55efb2');
 export const BRACKET_COLOR = Color.fromCssColorString('#adffe0');
+const DISTANCE_DISPLAY_CONDITION = new DistanceDisplayCondition(0, 50_000_000);
 
 export function createLaunchSiteMarkers(
 	viewer: Viewer,
@@ -86,6 +88,7 @@ export function createLaunchSiteMarkers(
 					rotation: Math.PI / 4,
 					color: viewer.selectedEntity === entity ? SELECTED_COLOR : NORMAL_COLOR,
 					heightReference: HeightReference.RELATIVE_TO_TERRAIN,
+					distanceDisplayCondition: DISTANCE_DISPLAY_CONDITION,
 					disableDepthTestDistance: Number.POSITIVE_INFINITY
 				});
 				const frame = collection.add({
@@ -97,6 +100,7 @@ export function createLaunchSiteMarkers(
 					color: BRACKET_COLOR,
 					show: viewer.selectedEntity === entity,
 					heightReference: HeightReference.RELATIVE_TO_TERRAIN,
+					distanceDisplayCondition: DISTANCE_DISPLAY_CONDITION,
 					disableDepthTestDistance: Number.POSITIVE_INFINITY
 				});
 				markers.set(id, { entity, billboard, frame });

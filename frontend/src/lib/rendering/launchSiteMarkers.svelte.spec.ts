@@ -40,6 +40,15 @@ afterEach(() => {
 });
 
 describe('Launch-site marker visibility during Moon orbit', () => {
+	it('applies the same 50,000 km camera-distance cutoff to points and selected frames', () => {
+		const { collection } = fixture();
+		for (let index = 0; index < collection.length; index++) {
+			const condition = collection.get(index).distanceDisplayCondition;
+			expect(condition?.near).toBe(0);
+			expect(condition?.far).toBe(50_000_000);
+		}
+	});
+
 	it('hides points and selected frames and restores them on return to Earth', () => {
 		const { viewer, markers, collection, update } = fixture();
 		markers.setSelected(viewer.entities.getById('near'));
