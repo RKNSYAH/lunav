@@ -1,0 +1,51 @@
+@import 'tailwindcss';
+
+@theme {
+  --font-primary: "Anta", sans-serif;
+  --font-secondary: "Sen Variable", sans-serif;
+  --color-surface: #0b0e0e;
+  --color-accent: #68c35d;
+  --color-outline: #505757;
+  --color-foreground: #e5e7e6;
+}
+
+@theme inline {
+  --font-sans: var(--font-secondary);
+}
+
+@layer base {
+  body {
+    font-family: var(--font-secondary);
+    font-size-adjust: from-font;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    font-family: var(--font-primary);
+    font-weight: 400;
+  }
+}
+
+/* Keep Cesium's generated credits compact without hiding attribution or links. */
+.map-credits .cesium-widget-credits {
+  position: static;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  text-shadow: none;
+}
+
+.map-credits .cesium-credit-wrapper,
+.map-credits .cesium-credit-wrapper a {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+}
+
+.map-credits img {
+  max-block-size: 1rem;
+  inline-size: auto;
+}
+
+.map-credits .cesium-credit-delimiter {
+  padding-inline: 0.25rem;
+}

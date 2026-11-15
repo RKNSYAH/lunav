@@ -1,0 +1,15 @@
+[project]
+name = "backend"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi[standard]>=0.162.7",
+    "lamberthub>=1.0.0",
+    "numpy>=1.24",
+    "pyproj>=3.6",
+    "rasterio>=1.4",
+    "requests>=2.31",
+    "spiceypy>=8.0",
+]

@@ -1,0 +1,226 @@
+from lunar_engine import (
+    initialize_spice_kernels,
+    get_moon_positions,
+    get_moon_orientation,
+    find_flight_opportunities,
+    get_flight_trajectory,
+    retrieve_launch_site_coordinates,
+    site_angle,
+    validate_site_angles,
+    check_earth_visibility,
+    check_sunlight,
+)
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+import launch_sites as ls
+import requests
+import spiceypy as spice
+from spiceypy.utils.exceptions import SpiceyError
+from datetime import datetime, timezone
+from contextlib import asynccontextmanager
+from threading import Lock
+from typing import Annotated
+from terrain import MAX_DISTANCE_M, TerrainDataError
+
+mission_profile = {
+        "search": {
+            "days": 30,
+            "step_minutes": 30,
+        },
+        "transfer": {
+            "duration_hours": [72, 84, 96],
+            "approach_altitude_km": 100,
+        },
+    }
+
+# SPICE uses shared process-wide state and must not be called concurrently.
+spice_lock = Lock()
+
+Latitude = Annotated[float, Field(ge=-90, le=90, allow_inf_nan=False)]
+Longitude = Annotated[float, Field(ge=-180, le=180, allow_inf_nan=False)]
+EphemerisTime = Annotated[float, Field(allow_inf_nan=False)]
+
+
+class FlightOpportunityRequest(BaseModel):
+    launch_site_id: str
+    landing_site: tuple[Latitude, Longitude]  # (latitude, longitude), degrees
+
+
+class FlightTrajectoryRequest(BaseModel):
+    spacecraft_id: int
+    et: list[EphemerisTime] = Field(
+        min_length=1, description="Sample times in seconds past J2000 (ET)."
+    )
+
+
+class VisibilityQuery(BaseModel):
+    et: EphemerisTime
+    lat: Latitude
+    lon: Longitude
+    observer_height_m: float = Field(
+        default=0.0, ge=0, allow_inf_nan=False,
+        description="Observer height above local terrain in metres.",
+    )
+    max_distance_m: float = Field(
+        default=MAX_DISTANCE_M, gt=0, le=MAX_DISTANCE_M, allow_inf_nan=False,
+        description="Terrain search range in metres; clear results apply only within this range.",
+    )
+
+
+def starting_et(et: float | None) -> float:
+    if et is not None:
+        return et
+    return spice.str2et(datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f UTC"))
+
+
+def search_flight_opportunities(req: FlightOpportunityRequest):
+    if req.launch_site_id not in ls.launch_sites:
+        raise HTTPException(status_code=404, detail="Launch site not found.")
+    with spice_lock:
+        return find_flight_opportunities(req.launch_site_id, req.landing_site, mission_profile)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    initialize_spice_kernels()
+    print("LUNAV kernels initialized.")
+    yield
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.exception_handler(SpiceyError)
+async def spice_error_handler(request: Request, exc: SpiceyError):
+    return JSONResponse(
+        status_code=400,
+        content={"detail": f"SPICE could not evaluate the requested body or time: {exc.short}"},
+    )
+
+
+@app.exception_handler(TerrainDataError)
+async def terrain_error_handler(request: Request, exc: TerrainDataError):
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.get("/health")
+async def health_check():
+    return {"status": "healthy"}
+
+@app.get("/launch_sites")
+async def get_launch_sites():
+    return ls.launch_sites
+
+
+@app.get("/launch_site_coordinates/{launch_site_id}")
+def launch_site_coordinates(launch_site_id: str):
+    try:
+        latitude, longitude = retrieve_launch_site_coordinates(launch_site_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"latitude": latitude, "longitude": longitude}
+
+
+@app.get("/moon_positions")
+def get_moon_position(
+    et: Annotated[float | None, Query(
+        allow_inf_nan=False, description="Start time in seconds past J2000 (ET); defaults to now."
+    )] = None,
+):
+    with spice_lock:
+        start = starting_et(et)
+        positions = get_moon_positions(start)
+        orientation = get_moon_orientation(start)
+
+    return {
+        "positions": positions,
+        "orientation": orientation,
+    }
+
+
+@app.get("/moon_orientation")
+def moon_orientation(
+    et: Annotated[float | None, Query(
+        allow_inf_nan=False, description="Start time in seconds past J2000 (ET); defaults to now."
+    )] = None,
+):
+    """Return 30 days of hourly MOON_ME-to-J2000 rotation matrices."""
+    with spice_lock:
+        return {"orientation": get_moon_orientation(starting_et(et))}
+
+
+@app.post("/flight_opportunities")
+def flight_opportunities(req: FlightOpportunityRequest):
+    """Return all engine candidates, including their feasibility flags."""
+    return {"opportunities": search_flight_opportunities(req)}
+
+
+@app.post("/closest_flight_opportunity")
+def closest_flight_opportunity(req: FlightOpportunityRequest):
+    """Return the earliest feasible liftoff in the search horizon."""
+    opportunities = search_flight_opportunities(req)
+    feasible = [item for item in opportunities if item["feasibility"] == "feasible"]
+    if not feasible:
+        raise HTTPException(status_code=404, detail="No feasible flight opportunity found.")
+    return min(feasible, key=lambda item: item["liftoff_utc"])
+
+
+@app.post("/flight_trajectory")
+def flight_trajectory(req: FlightTrajectoryRequest):
+    """Return Earth-centred J2000 states (km, km/s) from a loaded spacecraft SPK."""
+    with spice_lock:
+        return {"trajectory": get_flight_trajectory(req.spacecraft_id, req.et)}
+
+
+@app.get("/site_angle")
+def lunar_site_angle(
+    target: Annotated[str, Query(min_length=1)],
+    et: Annotated[float, Query(allow_inf_nan=False)],
+    lat: Annotated[float, Query(ge=-90, le=90, allow_inf_nan=False)],
+    lon: Annotated[float, Query(ge=-180, le=180, allow_inf_nan=False)],
+    height: Annotated[float, Query(
+        allow_inf_nan=False, description="Height above the lunar surface in metres."
+    )] = 0.0,
+):
+    """Return angles in degrees, checking zero-height Earth observations against Horizons.
+
+    `validated` is true/false when checked, or null for other targets or heights.
+    Horizons failures return 502 rather than being reported as a mismatch.
+    """
+    with spice_lock:
+        azimuth, elevation = site_angle(target, et, lat, lon, height)
+        validated = None
+        # The existing validator fixes its target to Earth and its site height to zero.
+        if target.strip().upper() in {"EARTH", "399"} and height == 0.0:
+            try:
+                validated = validate_site_angles(azimuth, elevation, et, lat, lon)
+            except (
+                requests.RequestException, ValueError, KeyError, IndexError, UnboundLocalError
+            ) as exc:
+                raise HTTPException(
+                    status_code=502, detail="JPL Horizons validation failed."
+                ) from exc
+    return {"azimuth": azimuth, "elevation": elevation, "validated": validated}
+
+
+@app.get("/earth_visibility")
+def earth_visibility(params: Annotated[VisibilityQuery, Query()]):
+    """Check Earth's centre against sampled terrain; null means insufficient DEM coverage."""
+    with spice_lock:
+        return check_earth_visibility(**params.model_dump())
+
+
+@app.get("/sunlight")
+def sunlight(params: Annotated[VisibilityQuery, Query()]):
+    """Check direct Sun-centre visibility, not partial sunlight, eclipses or irradiance."""
+    with spice_lock:
+        return check_sunlight(**params.model_dump())

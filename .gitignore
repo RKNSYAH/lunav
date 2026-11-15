@@ -1,0 +1,36 @@
+# Local experiments (not part of the monorepo)
+/prep/
+
+# Dependencies and virtual environments
+node_modules
+.venv
+
+# Frontend output
+.output
+.vercel
+.netlify
+.wrangler
+/frontend/.svelte-kit/
+/frontend/build/
+
+# Python-generated files and build output
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Environment files
+.env
+.env.*
+!.env.example
+!.env.test
+
+# Vite
+vite.config.js.timestamp-*
+vite.config.ts.timestamp-*
