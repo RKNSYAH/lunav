@@ -7,7 +7,6 @@ from .config import DataAccessError
 from .storage import RangeFile, catalog, read_json
 from synchronization import serialized_lru
 
-
 def intersects(a, b):
     return a[0] <= b[2] and a[2] >= b[0] and a[1] <= b[3] and a[3] >= b[1]
 
@@ -43,6 +42,7 @@ def records(bounds):
     regional window; the runtime never scans the raw archive.
     """
     import pyarrow.parquet as pq
+    import pyarrow.compute as pc
     from shapely import from_wkb
     from shapely.geometry import mapping
 
@@ -63,10 +63,14 @@ def records(bounds):
                     table = parquet.read_row_group(
                         group, columns=["source_id", "FIRST_Unit", "geometry", "bbox"], use_threads=False,
                     )
-                    for record in table.to_pylist():
-                        b = record["bbox"]
-                        if not intersects([b["xmin"], b["ymin"], b["xmax"], b["ymax"]], bounds):
-                            continue
+                    xmin, ymin, xmax, ymax = (pc.struct_field(table["bbox"], name) for name in ("xmin", "ymin", "xmax", "ymax"))
+                    if any(column.null_count for column in (xmin, ymin, xmax, ymax)):
+                        raise DataAccessError("corrupt_data", "The geological dataset has missing bounding boxes.")
+                    matches = pc.less_equal(xmin, bounds[2])
+                    matches = pc.and_(matches, pc.greater_equal(xmax, bounds[0]))
+                    matches = pc.and_(matches, pc.less_equal(ymin, bounds[3]))
+                    matches = pc.and_(matches, pc.greater_equal(ymax, bounds[1]))
+                    for record in table.filter(matches).drop(["bbox"]).to_pylist():
                         total_bytes += len(record["geometry"])
                         if total_bytes > 24 * 1024 * 1024:
                             raise DataAccessError("query_limit", "The geological query exceeds the geometry budget.")

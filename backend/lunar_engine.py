@@ -43,6 +43,26 @@ def solve_lambert(earth_gm_km3_s2, departure_position_km, approach_j2000_km, tof
     return izzo2015(earth_gm_km3_s2, departure_position_km, approach_j2000_km, tof_seconds)
 
 
+def _minimum_tli_delta_v(mu, departure_position, parking_velocity, arrival_position):
+    """Lower bound from two-body energy and the plane through both endpoints."""
+    x1, y1, z1 = map(float, departure_position)
+    x2, y2, z2 = map(float, arrival_position)
+    vx, vy, vz = map(float, parking_velocity)
+    r1_squared = x1 * x1 + y1 * y1 + z1 * z1
+    r2_squared = x2 * x2 + y2 * y2 + z2 * z2
+    nx, ny, nz = y1 * z2 - z1 * y2, z1 * x2 - x1 * z2, x1 * y2 - y1 * x2
+    normal_squared = nx * nx + ny * ny + nz * nz
+    if normal_squared <= 1e-24 * r1_squared * r2_squared:
+        return 0.0
+
+    normal_speed_squared = (vx * nx + vy * ny + vz * nz)**2 / normal_squared
+    plane_speed = sqrt(max(0.0, vx * vx + vy * vy + vz * vz - normal_speed_squared))
+    # Energy conservation requires v1² >= 2*mu*(1/r1 - 1/r2).
+    minimum_speed = sqrt(max(0.0, 2 * mu * (1 / sqrt(r1_squared) - 1 / sqrt(r2_squared))))
+    # Minimize the burn over all in-plane velocities at least this fast.
+    return sqrt(normal_speed_squared + max(0.0, minimum_speed - plane_speed)**2)
+
+
 def estimate_parking_insertion(
     liftoff_et, launch_fixed, launch_lon, earth_gm_km3_s2, *,
     ascent_seconds, altitude_km, heading_deg, rotation=None,
@@ -134,6 +154,7 @@ def find_flight_opportunities(
             launch headings in degrees clockwise from north, transfer durations,
             and feasibility constraints. Headings default to due east (90 degrees).
         diagnostics: Optional dict populated with counts by first rejection reason.
+            Proven delta-v lower bounds are rejected before attempting Lambert.
         start_utc: Optional fixed UTC search start; defaults to the next half hour.
         feasible_only: Skip rejected trajectories while retaining rejection counts.
 
@@ -189,6 +210,7 @@ def find_flight_opportunities(
     for offset_seconds in range(0, horizon_seconds + 1, step_seconds):
         liftoff_et = now_et + offset_seconds
         insertion_rotation = spice.pxform("IAU_EARTH", "J2000", liftoff_et + 300)
+        zero_coast_solutions = {}
 
         for heading_deg in headings:
             insertion_et, insertion_state = estimate_parking_insertion(
@@ -224,9 +246,28 @@ def find_flight_opportunities(
 
                     moon_state, approach_moon_frame = cached
 
-                    try:
-                        v_departure, v_arrival = solve_lambert(gm_earth_km3_s2, departure_position, approach_moon_frame, tof_seconds)
-                    except (ValueError, RuntimeError):
+                    # Keep 1 mm/s slack at the limit for floating-point roundoff.
+                    if _minimum_tli_delta_v(
+                        gm_earth_km3_s2, departure_position, departure_velocity,
+                        approach_moon_frame,
+                    ) > max_tli_delta_v + 1e-6:
+                        counts["delta_v_exceeded"] += 1
+                        continue
+
+                    if coast_seconds == 0 and duration_hours in zero_coast_solutions:
+                        v_departure, v_arrival = zero_coast_solutions[duration_hours]
+                    else:
+                        try:
+                            v_departure, v_arrival = solve_lambert(
+                                gm_earth_km3_s2, departure_position, approach_moon_frame, tof_seconds
+                            )
+                        except ValueError:
+                            counts["lambert_failed"] += 1
+                            continue
+                        if coast_seconds == 0:
+                            zero_coast_solutions[duration_hours] = (v_departure, v_arrival)
+
+                    if v_arrival is None or v_departure is None:
                         counts["lambert_failed"] += 1
                         continue
 

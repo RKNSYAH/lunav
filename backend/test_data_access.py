@@ -7,7 +7,7 @@ import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from threading import Barrier, BoundedSemaphore, Event
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -107,14 +107,78 @@ class DataAccessTests(unittest.TestCase):
             for _ in range(main.ANALYSIS_CONCURRENCY):
                 main.analysis_slots.acquire()
             try:
-                response = client.post("/landing_analysis", json={
-                    "lat": -89, "lon": 0, "et": 0, "duration_hours": 1,
-                })
+                with self.assertLogs("lunav.data", level="WARNING") as logs:
+                    response = client.post("/landing_analysis", json={
+                        "lat": -89, "lon": 0, "et": 0, "duration_hours": 1,
+                    })
             finally:
                 for _ in range(main.ANALYSIS_CONCURRENCY):
                     main.analysis_slots.release()
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.headers["Retry-After"], "5")
+        self.assertIn("operation=landing_analysis cause=busy", "\n".join(logs.output))
+
+    def test_landing_errors_log_storage_codes_or_unexpected_tracebacks(self):
+        from fastapi.testclient import TestClient
+        import main
+        for error, status, message in (
+            (DataAccessError("network", "Storage unavailable"), 503, "cause=storage code=network"),
+            (ValueError("Unexpected calculation failure"), 500, "cause=unexpected"),
+        ):
+            with self.subTest(error=error), patch("main.initialize_spice_kernels"), \
+                 patch("main.analyze_landing_site", side_effect=error), \
+                 patch("main.get_terrain") as get_terrain, \
+                 TestClient(main.app, raise_server_exceptions=False) as client:
+                get_terrain.cache_info.return_value.currsize = 0
+                with self.assertLogs("lunav.data", level="WARNING") as logs:
+                    response = client.post("/landing_analysis", json={
+                        "lat": -89, "lon": 0, "et": 0, "duration_hours": 1,
+                    })
+                self.assertEqual(response.status_code, status)
+                self.assertNotIn("Retry-After", response.headers)
+                self.assertIn(message, "\n".join(logs.output))
+                self.assertEqual(any(record.exc_info is not None for record in logs.records), status == 500)
+                self.assertFalse(main.landing_pending)
+
+    def test_partial_landing_results_log_failed_dataset_and_phase_timings(self):
+        import landing_analysis
+        with patch("landing_analysis.hydrogen_at", side_effect=DataAccessError("network", "Storage unavailable")), \
+             patch("landing_analysis.geology_region", side_effect=DataAccessError("missing_object", "Missing geology")), \
+             self.assertLogs("lunav.data", level="INFO") as logs:
+            result = landing_analysis.region_context(-89, 0)
+        text = "\n".join(logs.output)
+        self.assertEqual(len(result["warnings"]), 2)
+        self.assertIn("phase=hydrogen lat=-89 lon=0 code=network", text)
+        self.assertIn("phase=geology lat=-89 lon=0 code=missing_object", text)
+        self.assertIn("phase=hydrogen state=finished elapsed_ms=", text)
+        self.assertIn("phase=geology state=finished elapsed_ms=", text)
+
+    def test_geology_errors_log_source_and_detail_without_credentials(self):
+        import landing_analysis
+        config = SimpleNamespace(source="r2", access_key="test-access-key", secret_key="test-secret-key")
+        message = ("Invalid geometry\naccess=test-access-key secret=test-secret-key "
+                   "HTTPS://storage.example/geology?X-Amz-Signature=test-signature "
+                   + "x" * 1200)
+        for source, error_type in (("r2", ValueError), ("local", FileNotFoundError),
+                                   ("r2", landing_analysis.shapefile.ShapefileException)):
+            config.source = source
+            with self.subTest(source=source, error_type=error_type), \
+                 patch("landing_analysis.settings", return_value=config), \
+                 patch("landing_analysis.hydrogen_at", return_value=None), \
+                 patch("landing_analysis.geology_region", side_effect=error_type(message)), \
+                 self.assertLogs("lunav.data", level="WARNING") as logs:
+                result = landing_analysis.region_context(-89.5, 0)
+            text = "\n".join(logs.output)
+            self.assertIn(f"source={source} error_type={error_type.__name__} detail=Invalid geometry", text)
+            self.assertIn("access=[REDACTED] secret=[REDACTED] [URL REDACTED]", text)
+            for sensitive in (config.access_key, config.secret_key, "storage.example", "test-signature"):
+                self.assertNotIn(sensitive, text)
+            self.assertTrue(all(record.exc_info is None for record in logs.records))
+            detail = logs.records[0].getMessage().split(" detail=", 1)[1]
+            self.assertLessEqual(len(detail), 1000)
+            self.assertNotIn("\n", detail)
+            self.assertIsNone(result["geology"])
+            self.assertEqual(result["warnings"], ["Geologic dataset unavailable; unit classification is unknown."])
 
     def test_two_site_requests_overlap_but_a_third_is_rejected(self):
         import main
@@ -141,10 +205,61 @@ class DataAccessTests(unittest.TestCase):
             self.assertEqual(a.result(timeout=5)["lat"], -89)
             self.assertEqual(b.result(timeout=5)["lat"], -88)
 
+    def test_identical_landing_requests_share_work_and_allow_retry_after_failure(self):
+        import main
+        params = main.LandingAnalysisRequest(lat=-89, lon=0, et=0, duration_hours=1)
+        for outcome in ({"warnings": []}, {"warnings": ["Incomplete DEM coverage"]},
+                        DataAccessError("network", "Storage unavailable")):
+            with self.subTest(outcome=outcome):
+                main.landing_results.clear()
+                self.addCleanup(main.landing_results.clear)
+                started, waiting, release = Event(), Event(), Event()
+                pending = Future()
+                original_result = pending.result
+
+                def analyze(**kwargs):
+                    started.set()
+                    if not release.wait(timeout=5):
+                        raise TimeoutError("Test did not release analysis")
+                    if isinstance(outcome, Exception):
+                        raise outcome
+                    return outcome
+
+                def wait_for_result():
+                    waiting.set()
+                    return original_result(timeout=5)
+
+                with patch("main.analysis_slots", BoundedSemaphore(1)), \
+                     patch("main.analyze_landing_site", side_effect=analyze) as calculate, \
+                     patch("main.get_terrain") as get_terrain:
+                    get_terrain.cache_info.return_value.currsize = 0
+                    with patch("main.Future", return_value=pending), \
+                         patch.object(pending, "result", side_effect=wait_for_result), \
+                         ThreadPoolExecutor(max_workers=2) as pool:
+                        first = pool.submit(main.landing_analysis, params)
+                        try:
+                            self.assertTrue(started.wait(timeout=5))
+                            second = pool.submit(main.landing_analysis, params)
+                            self.assertTrue(waiting.wait(timeout=5))
+                            self.assertEqual(calculate.call_count, 1)
+                        finally:
+                            release.set()
+                        for request in (first, second):
+                            if isinstance(outcome, Exception):
+                                with self.assertRaisesRegex(DataAccessError, "Storage unavailable"):
+                                    request.result(timeout=5)
+                            else:
+                                self.assertEqual(request.result(timeout=5), outcome)
+                    self.assertEqual(main.landing_pending, {})
+                    calculate.side_effect = None
+                    calculate.return_value = {"warnings": []}
+                    self.assertIsInstance(main.landing_analysis(params), dict)
+                    self.assertEqual(calculate.call_count, 1 if outcome == {"warnings": []} else 2)
+
     def test_scientific_request_releases_slots_when_setup_or_cleanup_fails(self):
         import main
         failures = [
-            ("main.monotonic", RuntimeError("injected failure")),
+            ("main.perf_counter", RuntimeError("injected failure")),
             ("main.metrics", RuntimeError("injected failure")),
             ("main.metrics", [{}, RuntimeError("injected failure")]),
             ("main.get_terrain", RuntimeError("injected failure")),

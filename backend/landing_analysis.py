@@ -1,9 +1,12 @@
 """Arrival-anchored surface estimates and regional dataset lookups."""
 
 import csv
+import logging
+import re
 from functools import lru_cache
 from math import radians
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 from rasterio.features import rasterize
@@ -14,7 +17,7 @@ import spiceypy as spice
 
 from lunar_engine import check_earth_visibility, check_sunlight
 from terrain import MOON_RADIUS_M, TerrainDataError, get_terrain, validate_observer, MAX_DISTANCE_M
-from data_access.config import DataAccessError, remote_enabled
+from data_access.config import DataAccessError, remote_enabled, settings
 from data_access import geology as remote_geology, hydrogen as remote_hydrogen
 from data_access.storage import catalog, read_bytes
 from synchronization import spice_lock
@@ -22,6 +25,16 @@ from synchronization import spice_lock
 DATA = Path(__file__).resolve().parent / "data"
 GIS = DATA / "Unified_Geologic_Map_of_the_Moon_GIS" / "Lunar_GIS"
 MAP_WIDTH, MAP_HEIGHT = 320, 160
+log = logging.getLogger("lunav.data")
+
+
+def _dataset_error_detail(exc, config):
+    # GDAL exceptions may include signed URLs; never log their raw traceback.
+    detail = re.sub(r"https?://\S+", "[URL REDACTED]", str(exc), flags=re.IGNORECASE)
+    for credential in (config.access_key, config.secret_key):
+        if credential:
+            detail = detail.replace(credential, "[REDACTED]")
+    return " ".join(detail.split())[:1000]
 
 
 @lru_cache(maxsize=1)
@@ -67,8 +80,7 @@ def geology_definitions():
 
 
 def region_bounds(lat, lon):
-    centre_lat = min(86.0, max(-86.0, lat))
-    return [lon - 8, centre_lat - 4, lon + 8, centre_lat + 4]
+    return [lon - 1e-7, lat - 1e-7, lon + 1e-7, lat + 1e-7]
 
 
 def geology_records(bbox=None):
@@ -87,10 +99,7 @@ def geology_region(lat, lon):
     west, south, east, north = region_bounds(lat, lon)
     metres_per_degree = radians(1) * MOON_RADIUS_M
     descriptions, colors = geology_definitions()
-    transform = from_bounds(west, south, east, north, MAP_WIDTH, MAP_HEIGHT)
-    point_transform = from_bounds(lon - 1e-7, lat - 1e-7, lon + 1e-7, lat + 1e-7, 1, 1)
-    shapes, units = [], []
-    labels = np.zeros((MAP_HEIGHT, MAP_WIDTH), dtype="uint16")
+    point_transform = from_bounds(west, south, east, north, 1, 1)
     site_unit = None
     for shift in (-360, 0, 360):
         bbox = [(west - shift) * metres_per_degree, south * metres_per_degree,
@@ -105,47 +114,51 @@ def geology_region(lat, lon):
                 geometry["coordinates"] = coordinates(geometry["coordinates"])
             else:
                 geometry["coordinates"] = [coordinates(poly) for poly in geometry["coordinates"]]
-            if code not in units:
-                units.append(code)
-            shapes.append((geometry, units.index(code) + 1))
             if rasterize([(geometry, 1)], out_shape=(1, 1), transform=point_transform)[0, 0]:
                 site_unit = code
-            if len(shapes) >= 16:
-                rasterize(shapes, out=labels, transform=transform)
-                shapes.clear()
-    if shapes:
-        rasterize(shapes, out=labels, transform=transform)
-    legend = [{"code": code, "name": descriptions.get(code, {}).get("Name", code),
-               "color": colors.get(code, "#888888")} for code in units]
     detail = descriptions.get(site_unit, {})
-    return labels, legend, ({
+    return {
         "code": site_unit, "name": detail.get("Name", site_unit),
         "description": detail.get("Description", ""),
         "interpretation": detail.get("Interpretation", ""),
         "color": colors.get(site_unit, "#888888"),
-    } if site_unit else None)
+    } if site_unit else None
 
 
 def region_context(lat, lon):
     result = {"bounds": region_bounds(lat, lon), "hydrogen": None, "geology": None,
               "geology_legend": [], "warnings": []}
+    started = perf_counter()
+    log.info("Landing phase=hydrogen state=started lat=%s lon=%s", lat, lon)
     try:
         result["hydrogen"] = hydrogen_at(lat, lon)
     except DataAccessError as exc:
+        log.warning("Landing phase=hydrogen lat=%s lon=%s code=%s detail=%s", lat, lon, exc.code, str(exc))
         result["warnings"].append(f"Hydrogen data unavailable ({exc.code}); abundance is unknown.")
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        log.warning("Landing phase=hydrogen lat=%s lon=%s error_type=%s", lat, lon, type(exc).__name__)
         result["warnings"].append("Hydrogen dataset unavailable; abundance is unknown.")
+    finally:
+        log.info("Landing phase=hydrogen state=finished elapsed_ms=%.3f", (perf_counter() - started) * 1000)
+    started = perf_counter()
+    log.info("Landing phase=geology state=started lat=%s lon=%s", lat, lon)
     try:
-        _, result["geology_legend"], result["geology"] = geology_region(lat, lon)
+        result["geology"] = geology_region(lat, lon)
         descriptions, colors = geology_definitions()
         result["geology_legend"] = [
             {"code": code, "name": descriptions.get(code, {}).get("Name", code), "color": color}
             for code, color in colors.items()
         ]
     except DataAccessError as exc:
+        log.warning("Landing phase=geology lat=%s lon=%s code=%s detail=%s", lat, lon, exc.code, str(exc))
         result["warnings"].append(f"Geologic data unavailable ({exc.code}); unit classification is unknown.")
-    except (OSError, ValueError, shapefile.ShapefileException):
+    except (OSError, ValueError, shapefile.ShapefileException) as exc:
+        config = settings()
+        log.warning("Landing phase=geology lat=%s lon=%s source=%s error_type=%s detail=%s",
+                    lat, lon, config.source, type(exc).__name__, _dataset_error_detail(exc, config))
         result["warnings"].append("Geologic dataset unavailable; unit classification is unknown.")
+    finally:
+        log.info("Landing phase=geology state=finished elapsed_ms=%.3f", (perf_counter() - started) * 1000)
     return result
 
 
@@ -243,8 +256,12 @@ def analyze_landing_site(lat, lon, et, duration_hours=120):
     context = region_context(lat, lon)
     sunlight, earth = [], []
     surface = {"elevation_m": None, "slope_deg": None, "slope_baseline_m": None}
+    phase = "terrain"
+    started = perf_counter()
+    log.info("Landing phase=%s state=started lat=%s lon=%s", phase, lat, lon)
     try:
         surface = get_terrain().surface_properties(lat, lon)
+        log.info("Landing phase=%s state=finished elapsed_ms=%.3f", phase, (perf_counter() - started) * 1000)
         if surface["elevation_m"] is None:
             context["warnings"].append(
                 "No DEM elevation is available at this site. Sunlight and Earth visibility "
@@ -252,10 +269,15 @@ def analyze_landing_site(lat, lon, et, duration_hours=120):
             )
             sunlight = earth = [None] * duration_hours
         else:
+            phase = "visibility"
+            started = perf_counter()
+            log.info("Landing phase=%s state=started lat=%s lon=%s et=%s hours=%d",
+                     phase, lat, lon, et, duration_hours)
             for hour in range(duration_hours):
                 sample_et = et + (hour + 0.5) * 3600
                 sunlight.append(check_sunlight(sample_et, lat, lon)["visible"])
                 earth.append(check_earth_visibility(sample_et, lat, lon)["visible"])
+            log.info("Landing phase=%s state=finished elapsed_ms=%.3f", phase, (perf_counter() - started) * 1000)
             if None in sunlight or None in earth:
                 context["warnings"].append(
                     "Incomplete DEM coverage along the sampled terrain horizons leaves some "
@@ -263,12 +285,17 @@ def analyze_landing_site(lat, lon, et, duration_hours=120):
                     "up to 120 km from this site; unknown hours are not counted as visible."
                 )
     except DataAccessError as exc:
+        log.warning("Landing phase=%s lat=%s lon=%s code=%s detail=%s elapsed_ms=%.3f",
+                    phase, lat, lon, exc.code, str(exc), (perf_counter() - started) * 1000)
         context["warnings"].append(str(exc))
         sunlight = earth = [None] * duration_hours
     both = [False if sun is False or visible is False else
              None if sun is None or visible is None else True for sun, visible in zip(sunlight, earth)]
+    started = perf_counter()
+    log.info("Landing phase=utc_conversion state=started lat=%s lon=%s et=%s", lat, lon, et)
     with spice_lock:
         start_utc = spice.et2utc(et, "ISOC", 0) + "Z"
+    log.info("Landing phase=utc_conversion state=finished elapsed_ms=%.3f", (perf_counter() - started) * 1000)
     return {
         **context, **surface, "lat": lat, "lon": lon,
         "start_utc": start_utc, "duration_hours": duration_hours,

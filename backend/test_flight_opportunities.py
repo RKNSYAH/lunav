@@ -146,6 +146,39 @@ class FlightOpportunityTests(unittest.TestCase):
         results[0]["trajectory"][0][1][0] = -1
         self.assertEqual(results[1]["trajectory"][0][1][0], 6378.0)
 
+    def test_zero_coast_cache_restores_departure_velocity(self):
+        zero_coast_departure = np.array([0, 10.8, 0])
+        self.solver.side_effect = [
+            (zero_coast_departure, self.inbound),
+            *[(self.departure, self.inbound)] * 9,
+        ]
+        results = lunar_engine.find_flight_opportunities(
+            "KSC_LC39A", (0, 0), self.profile, feasible_only=True,
+        )
+        zero_coast = [item for item in results if item["coast_seconds"] == 0]
+        self.assertEqual(len(zero_coast), 3)
+        self.assertEqual(self.solver.call_count, 10)
+        for item in zero_coast:
+            self.assertAlmostEqual(item["tli_delta_v"], 3.0)
+            tli_state = next(state for et, state in item["trajectory"] if et == 300)
+            self.assertEqual(tli_state[3:], zero_coast_departure.tolist())
+
+    def test_delta_v_bound_rejects_impossible_transfers_without_lambert(self):
+        self.insertion.return_value = (300.0, np.array([6578.0, 0, 0, 0, 0, 7.8]))
+        self.enterContext(patch(
+            "lunar_engine.spice.spkezr",
+            return_value=(np.array([0, 384400.0, 0, 0, 0, 0]), 0),
+        ))
+        counts = {}
+        results = lunar_engine.find_flight_opportunities(
+            "KSC_LC39A", (0, 0), self.profile, diagnostics=counts, feasible_only=True,
+        )
+        self.assertEqual(results, [])
+        self.assertEqual(counts["attempted"], 12)
+        self.assertEqual(counts["delta_v_exceeded"], 12)
+        self.assertEqual(counts["lambert_failed"], 0)
+        self.solver.assert_not_called()
+
     def test_feasible_only_preserves_results_and_counts_without_discarded_trajectories(self):
         self.profile["launch"]["headings_deg"] = [90]
         solutions = [
@@ -190,7 +223,7 @@ class FlightOpportunityTests(unittest.TestCase):
             request = {"launch_site_id": "KSC_LC39A", "landing_site": [0, 0]}
             first = client.post("/flight_opportunities", json=request).json()
             second = client.post("/flight_opportunities", json=request).json()
-        self.assertEqual(self.solver.call_count, 12)
+        self.assertEqual(self.solver.call_count, 10)
         self.assertEqual(weather.call_count, 2)
         self.assertEqual(first["diagnostics"], second["diagnostics"])
         self.assertEqual(second["opportunities"][0]["weather"], {"status": "fresh"})
@@ -225,6 +258,33 @@ class FlightOpportunityTests(unittest.TestCase):
             self.assertEqual(lunar_engine.flight_search_start(), boundary)
             clock.now.return_value = boundary + timedelta(microseconds=1)
             self.assertEqual(lunar_engine.flight_search_start(), boundary + timedelta(minutes=30))
+
+
+class DeltaVLowerBoundTests(unittest.TestCase):
+    def test_bound_never_exceeds_burn_for_propagated_two_body_transfers(self):
+        rng = np.random.default_rng(42)
+        mu = 398600.0
+        for _ in range(64):
+            up = rng.normal(size=3)
+            up /= np.linalg.norm(up)
+            departure = 6578.0 * up
+            tangent = np.cross(up, rng.normal(size=3))
+            tangent /= np.linalg.norm(tangent)
+            transfer_velocity = rng.uniform(6, 12) * tangent + rng.uniform(-1, 1) * up
+            state = np.concatenate((departure, transfer_velocity))
+            arrival = lunar_engine.spice.prop2b(mu, state, float(rng.uniform(3600, 345600)))[:3]
+            parking_velocity = rng.normal(size=3)
+            parking_velocity *= 7.8 / np.linalg.norm(parking_velocity)
+            lower_bound = lunar_engine._minimum_tli_delta_v(mu, departure, parking_velocity, arrival)
+            actual_burn = float(np.linalg.norm(transfer_velocity - parking_velocity))
+            self.assertGreaterEqual(lower_bound, 0.0)
+            self.assertLessEqual(lower_bound, actual_burn + 1e-9)
+
+    def test_collinear_endpoints_fall_back_to_solver(self):
+        for arrival in ([384400.0, 0, 0], [-384400.0, 0, 0], [0, 0, 0]):
+            self.assertEqual(lunar_engine._minimum_tli_delta_v(
+                398600.0, [6578.0, 0, 0], [0, 7.8, 0], arrival,
+            ), 0.0)
 
 
 class LaunchSequenceTests(unittest.TestCase):
