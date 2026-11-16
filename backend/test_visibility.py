@@ -1,5 +1,7 @@
 import unittest
 from unittest.mock import Mock, patch
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import numpy as np
 
@@ -72,6 +74,36 @@ class BodyVisibilityTests(unittest.TestCase):
                         "et": 123, "lat": -89.5, "lon": 20, **changes
                     })
         self.get_dem.assert_not_called()
+
+    def test_terrain_work_overlaps_while_spice_calls_are_serialized(self):
+        ground = Barrier(2)
+        horizons = Barrier(2)
+        observations = []
+        from synchronization import spice_lock
+
+        def elevation(*args):
+            ground.wait(timeout=5)
+            return -2000
+
+        def angles(*args, **kwargs):
+            self.assertTrue(spice_lock._is_owned())
+            observations.append(args[0])
+            return 90, 5
+
+        def visibility(*args, **kwargs):
+            self.assertFalse(spice_lock._is_owned())
+            horizons.wait(timeout=5)
+            return {"visible": True}
+
+        self.dem.elevation_at.side_effect = elevation
+        self.dem.check_visibility.side_effect = visibility
+        self.angles.side_effect = angles
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(lunar_engine.check_sunlight, 123, -89, 0)
+            b = pool.submit(lunar_engine.check_earth_visibility, 123, -88, 45)
+            self.assertTrue(a.result(timeout=5)["visible"])
+            self.assertTrue(b.result(timeout=5)["visible"])
+        self.assertCountEqual(observations, ["SUN", "EARTH"])
 
 
 if __name__ == "__main__":

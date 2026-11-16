@@ -6,6 +6,8 @@ import re
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from threading import Barrier, Event
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -102,15 +104,87 @@ class DataAccessTests(unittest.TestCase):
         from fastapi.testclient import TestClient
         import main
         with patch("main.initialize_spice_kernels"), TestClient(main.app) as client:
-            main.analysis_slots.acquire()
+            for _ in range(main.ANALYSIS_CONCURRENCY):
+                main.analysis_slots.acquire()
             try:
                 response = client.post("/landing_analysis", json={
                     "lat": -89, "lon": 0, "et": 0, "duration_hours": 1,
                 })
             finally:
-                main.analysis_slots.release()
+                for _ in range(main.ANALYSIS_CONCURRENCY):
+                    main.analysis_slots.release()
         self.assertEqual(response.status_code, 503)
         self.assertEqual(response.headers["Retry-After"], "5")
+
+    def test_two_site_requests_overlap_but_a_third_is_rejected(self):
+        import main
+        entered = Barrier(3)
+        release = Event()
+
+        def analyze(**params):
+            entered.wait(timeout=5)
+            self.assertTrue(release.wait(timeout=5))
+            return params
+
+        with patch("main.analyze_landing_site", side_effect=analyze), \
+             patch("main.get_terrain") as get_terrain, ThreadPoolExecutor(max_workers=2) as pool:
+            get_terrain.cache_info.return_value.currsize = 0
+            a = pool.submit(main.landing_analysis, main.LandingAnalysisRequest(lat=-89, lon=0, et=0))
+            b = pool.submit(main.landing_analysis, main.LandingAnalysisRequest(lat=-88, lon=45, et=0))
+            try:
+                entered.wait(timeout=5)
+                with self.assertRaises(main.HTTPException) as error:
+                    main.landing_analysis(main.LandingAnalysisRequest(lat=-87, lon=90, et=0))
+                self.assertEqual(error.exception.status_code, 503)
+            finally:
+                release.set()
+            self.assertEqual(a.result(timeout=5)["lat"], -89)
+            self.assertEqual(b.result(timeout=5)["lat"], -88)
+
+    def test_independent_block_misses_do_not_share_a_network_lock(self):
+        cache = ByteLRU(16)
+        entered = Barrier(2)
+
+        def create():
+            entered.wait(timeout=5)
+            return np.ones(2, dtype=np.float32)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(cache.get_or_create, "a", create)
+            b = pool.submit(cache.get_or_create, "b", create)
+            self.assertEqual(a.result(timeout=5).size, 2)
+            self.assertEqual(b.result(timeout=5).size, 2)
+        self.assertEqual(cache.bytes, 16)
+
+    def test_flush_snapshot_does_not_lose_rays_added_during_remote_write(self):
+        cache = HorizonCache("v1")
+        config = SimpleNamespace(cache_enabled=True, cache_prefix="cache/test")
+        writing, release = Event(), Event()
+        saved = []
+
+        def put(key, value):
+            saved.append(value)
+            writing.set()
+            self.assertTrue(release.wait(timeout=5))
+
+        with patch("data_access.cache.settings", return_value=config), \
+             patch("data_access.cache.read_json", return_value={}), \
+             patch("data_access.cache.put_json", side_effect=put), ThreadPoolExecutor(max_workers=1) as pool:
+            def ray(angle):
+                return cache.get_or_create(-89, 0, angle, 0, 1000, 15,
+                                           lambda: HorizonResult(1, True, 1000), HorizonResult)
+            ray(0)
+            flush = pool.submit(cache.flush)
+            try:
+                self.assertTrue(writing.wait(timeout=5))
+                ray(90)
+                self.assertTrue(cache.dirty)
+                self.assertEqual(len(saved[0]["rays"]), 1)
+            finally:
+                release.set()
+            flush.result(timeout=5)
+            cache.flush()
+            self.assertEqual(len(saved[-1]["rays"]), 2)
 
     def test_hydrogen_preserves_exact_nearest_cell_ties(self):
         spec = {"width": 720, "height": 360, "lon_start": -179.75,

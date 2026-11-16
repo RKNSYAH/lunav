@@ -7,6 +7,7 @@ import numpy as np
 import requests as req
 import terrain
 from pathlib import Path
+from synchronization import spice_lock
 
 KERNEL_DIR = Path(__file__).resolve().parent / "kernel"
 KERNELS_TO_LOAD = [
@@ -361,13 +362,15 @@ def _check_body_visibility(
             "reason": "observer_elevation_unavailable",
         }
 
-    # Check that SPICE and the DEM use the same Moon radius
-    _, radii = spice.bodvrd("MOON", "RADII", 3)
-    if not np.allclose(np.asarray(radii) * 1000.0, dem.radius_m, rtol=0, atol=0.001):
-        raise terrain.TerrainDataError("SPICE lunar radii do not match the DEM reference sphere.")
-    azimuth, elevation = site_angle(
-        target, et, lat, lon, height=ground + observer_height_m
-    )
+    # Only SPICE calls share this lock. Terrain sampling above and horizon
+    # calculations below may run concurrently for independent landing sites.
+    with spice_lock:
+        _, radii = spice.bodvrd("MOON", "RADII", 3)
+        if not np.allclose(np.asarray(radii) * 1000.0, dem.radius_m, rtol=0, atol=0.001):
+            raise terrain.TerrainDataError("SPICE lunar radii do not match the DEM reference sphere.")
+        azimuth, elevation = site_angle(
+            target, et, lat, lon, height=ground + observer_height_m
+        )
     return {
         **observation,
         "azimuth_deg": azimuth,

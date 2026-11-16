@@ -1,18 +1,18 @@
 """Manifest-first GeoParquet queries in the original lunar projected CRS."""
 
-from functools import lru_cache
 from pyproj import CRS
 from pyproj.exceptions import CRSError
 
 from .config import DataAccessError
 from .storage import RangeFile, catalog, read_json
+from synchronization import serialized_lru
 
 
 def intersects(a, b):
     return a[0] <= b[2] and a[2] >= b[0] and a[1] <= b[3] and a[3] >= b[1]
 
 
-@lru_cache(maxsize=1)
+@serialized_lru(maxsize=1)
 def index():
     spec = catalog()["geology"]
     value = read_json(spec["key"], etag=spec["etag"])

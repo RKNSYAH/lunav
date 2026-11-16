@@ -17,6 +17,7 @@ from terrain import MOON_RADIUS_M, TerrainDataError, get_terrain, validate_obser
 from data_access.config import DataAccessError, remote_enabled
 from data_access import geology as remote_geology, hydrogen as remote_hydrogen
 from data_access.storage import catalog, read_bytes
+from synchronization import spice_lock
 
 DATA = Path(__file__).resolve().parent / "data"
 GIS = DATA / "Unified_Geologic_Map_of_the_Moon_GIS" / "Lunar_GIS"
@@ -40,7 +41,6 @@ def hydrogen_at(lat, lon):
     if remote_enabled():
         return remote_hydrogen.at(lat, lon)
     lons, lats, grid = hydrogen_grid()
-    # Longitude distance is circular, including the two cells adjacent to the seam.
     col = int(np.argmin(np.abs((lons - lon + 180) % 360 - 180)))
     row = int(np.argmin(np.abs(lats - lat)))
     return {
@@ -67,7 +67,6 @@ def geology_definitions():
 
 
 def region_bounds(lat, lon):
-    # Equirectangular context, not a distance-preserving polar or landing-hazard map.
     centre_lat = min(86.0, max(-86.0, lat))
     return [lon - 8, centre_lat - 4, lon + 8, centre_lat + 4]
 
@@ -93,7 +92,6 @@ def geology_region(lat, lon):
     shapes, units = [], []
     labels = np.zeros((MAP_HEIGHT, MAP_WIDTH), dtype="uint16")
     site_unit = None
-    # Query shifted source windows so regions crossing +/-180 degrees remain continuous.
     for shift in (-360, 0, 360):
         bbox = [(west - shift) * metres_per_degree, south * metres_per_degree,
                 (east - shift) * metres_per_degree, north * metres_per_degree]
@@ -254,7 +252,6 @@ def analyze_landing_site(lat, lon, et, duration_hours=120):
             )
             sunlight = earth = [None] * duration_hours
         else:
-            # ponytail: hourly midpoint bins, refine transition roots for sub-hour planning.
             for hour in range(duration_hours):
                 sample_et = et + (hour + 0.5) * 3600
                 sunlight.append(check_sunlight(sample_et, lat, lon)["visible"])
@@ -269,10 +266,12 @@ def analyze_landing_site(lat, lon, et, duration_hours=120):
         context["warnings"].append(str(exc))
         sunlight = earth = [None] * duration_hours
     both = [False if sun is False or visible is False else
-            None if sun is None or visible is None else True for sun, visible in zip(sunlight, earth)]
+             None if sun is None or visible is None else True for sun, visible in zip(sunlight, earth)]
+    with spice_lock:
+        start_utc = spice.et2utc(et, "ISOC", 0) + "Z"
     return {
         **context, **surface, "lat": lat, "lon": lon,
-        "start_utc": spice.et2utc(et, "ISOC", 0) + "Z", "duration_hours": duration_hours,
+        "start_utc": start_utc, "duration_hours": duration_hours,
         "sample_hours": 1, "sunlight": summarize_windows(sunlight),
         "earth_visibility": summarize_windows(earth), "both_visible": summarize_windows(both),
     }

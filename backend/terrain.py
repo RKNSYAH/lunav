@@ -19,6 +19,7 @@ from rasterio.windows import Window
 from data_access.config import DataAccessError, remote_enabled
 from data_access.storage import catalog, open_raster, request
 from data_access.cache import HorizonCache, blocks
+from synchronization import serialized_lru
 
 
 DEFAULT_DEM_PATH = Path(__file__).resolve().parent / "data" / "moon-trek-lola-south-pole-30m.tif"
@@ -289,7 +290,7 @@ class LunarTerrain:
         }
 
 
-@lru_cache(maxsize=1)
+@serialized_lru(maxsize=1)
 def get_terrain():
     """Prefer polar terrain, then SLDEM's mid-latitudes; no persistent raster handles."""
     if remote_enabled():

@@ -1,6 +1,7 @@
 <script lang="ts">
-	import { getAbortSignal, onMount } from 'svelte';
+	import { getAbortSignal, onMount, untrack } from 'svelte';
 	import { demReliefUrl, SITE_LEFT_PERCENT } from '../rendering/demRelief';
+	import { AnalysisBusyError, fetchLandingAnalysis } from './landingAnalysisRequest';
 
 	type Point = { latitude: number; longitude: number };
 	type Window = { start_hour: number; end_hour: number; visible: boolean | null };
@@ -62,9 +63,12 @@
 	let active = $state<'A' | 'B'>('A');
 	let layer = $state<'context' | 'geology'>('context');
 	let retry = $state(0);
+	let analysisRetry = $state(0);
 	let results = $state.raw<(Analysis | null)[]>([null, null]);
 	let errors = $state<(string | null)[]>([null, null]);
-	let loading = $state(false);
+	let pending = $state([false, false]);
+	const loading = $derived(pending.some(Boolean));
+	const completed = new Map<string, { result: Analysis; expires: number }>();
 	let latitude = $state<number | undefined>(undefined);
 	let longitude = $state<number | undefined>(undefined);
 	let mapError = $state(false);
@@ -129,26 +133,31 @@
 		} else detailTab.focus();
 	});
 
-	$effect(() => {
-		const points = [site, alternative];
-		const et = arrivalEt;
-		const duration_hours = duration;
-		const url = apiUrl;
-		void retry;
-		const signal = getAbortSignal();
-		results = [null, null];
-		errors = [null, null];
-		loading = true;
-		void Promise.all(
-			points.map(async (point, i) => {
-				if (!point) return;
+	async function loadSite(
+		point: Point | null, i: number, et: number, duration_hours: number,
+		url: string, signal: AbortSignal
+	) {
+		errors[i] = null;
+		if (!point) {
+			results = results.map((value, j) => j === i ? null : value);
+			pending[i] = false;
+			return;
+		}
+		const key = JSON.stringify([url, point.latitude, point.longitude, et, duration_hours]);
+		const cached = completed.get(key);
+		if (cached && cached.expires > Date.now()) {
+			completed.delete(key);
+			completed.set(key, cached);
+			results = results.map((value, j) => j === i ? cached.result : value);
+			pending[i] = false;
+			return;
+		}
+		results = results.map((value, j) => j === i ? null : value);
+		pending[i] = true;
 				try {
-					const response = await fetch(url + '/landing_analysis', {
-						method: 'POST',
-						headers: { 'Content-Type': 'application/json' },
-						signal,
-						body: JSON.stringify({ lat: point.latitude, lon: point.longitude, et, duration_hours })
-					});
+					const response = await fetchLandingAnalysis(
+						url, JSON.stringify({ lat: point.latitude, lon: point.longitude, et, duration_hours }), signal
+					);
 					if (!response.ok) throw new Error('Analysis request failed');
 					const result: Analysis = await response.json();
 					if (
@@ -185,16 +194,36 @@
 					) {
 						throw new Error('Invalid analysis response');
 					}
-					if (!signal.aborted) results = results.map((value, j) => (j === i ? result : value));
-				} catch {
+					if (!signal.aborted) {
+						results = results.map((value, j) => (j === i ? result : value));
+						// Do not freeze transient storage failures into the UI cache.
+						if (result.warnings.length === 0) {
+							completed.set(key, { result, expires: Date.now() + 5 * 60_000 });
+							while (completed.size > 8) completed.delete(completed.keys().next().value!);
+						}
+					}
+				} catch (error) {
 					if (!signal.aborted)
-						errors[i] =
-							`Site ${i === 0 ? 'A' : 'B'} analysis could not be loaded. Retry the analysis.`;
+						errors[i] = error instanceof AnalysisBusyError
+							? error.message
+							: `Site ${i === 0 ? 'A' : 'B'} analysis could not be loaded. Retry the analysis.`;
+				} finally {
+					if (!signal.aborted) pending[i] = false;
 				}
-			})
-		).finally(() => {
-			if (!signal.aborted) loading = false;
-		});
+	}
+
+	// Independent lifecycles: adding/changing B must not cancel a running A.
+	$effect(() => {
+		const point = site, et = arrivalEt, hours = duration, url = apiUrl;
+		void analysisRetry;
+		const signal = getAbortSignal();
+		untrack(() => void loadSite(point, 0, et, hours, url, signal));
+	});
+	$effect(() => {
+		const point = alternative, et = arrivalEt, hours = duration, url = apiUrl;
+		void analysisRetry;
+		const signal = getAbortSignal();
+		untrack(() => void loadSite(point, 1, et, hours, url, signal));
 	});
 	$effect(() => {
 		void mapUrl;
@@ -304,7 +333,7 @@
 		{#if tab === 'Compare' ? errors.some(Boolean) : errors[index]}<button
 				type="button"
 				class="w-full border border-[#929da1] bg-transparent p-[0.6rem] hover:bg-[#303a3e]"
-				onclick={() => retry++}>Retry analysis</button
+				onclick={() => analysisRetry++}>Retry analysis</button
 			>{/if}
 		<div
 			role="tabpanel"

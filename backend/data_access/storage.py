@@ -2,7 +2,6 @@
 
 from collections import Counter
 from contextlib import contextmanager
-from functools import lru_cache
 import io
 import json
 import logging
@@ -16,6 +15,7 @@ from botocore.exceptions import BotoCoreError, ClientError
 import rasterio
 
 from .config import DataAccessError, settings
+from synchronization import serialized_lru
 
 log = logging.getLogger("lunav.data")
 _metrics = Counter()
@@ -32,7 +32,7 @@ def metrics():
         return dict(_metrics)
 
 
-@lru_cache(maxsize=1)
+@serialized_lru(maxsize=1)
 def client():
     config = settings()
     if not all((config.endpoint, config.access_key, config.secret_key)):
@@ -112,7 +112,7 @@ def put_json(key, value):
             ContentType="application/json")
 
 
-@lru_cache(maxsize=1)
+@serialized_lru(maxsize=1)
 def catalog():
     value = read_json(settings().manifest_key)
     if (not isinstance(value, dict) or value.get("schema_version") != 1
@@ -174,6 +174,14 @@ _urls = {}
 _url_lock = Lock()
 
 
+@serialized_lru(maxsize=1)
+def configure_raster_cache():
+    # GDAL_CACHEMAX is process-global, unlike most per-thread GDAL options.
+    # Do not restore it on each read: overlapping Env contexts could restore an
+    # old (unbounded for this dyno) value while another reader is active.
+    rasterio.env.set_gdal_config("GDAL_CACHEMAX", 24 * 1024 * 1024)
+
+
 def raster_path(key):
     config = settings()
     # Prefer authenticated URLs when credentials are available. A public base
@@ -194,9 +202,10 @@ def raster_path(key):
 @contextmanager
 def open_raster(path=None, *, key=None):
     start = monotonic()
+    configure_raster_cache()
     # Values are bytes. Disable per-handle VSI caches and sidecar/directory probes.
     with rasterio.Env(
-        GDAL_CACHEMAX=24 * 1024 * 1024, CPL_VSIL_CURL_CACHE_SIZE=8 * 1024 * 1024,
+        CPL_VSIL_CURL_CACHE_SIZE=8 * 1024 * 1024,
         GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", CPL_VSIL_CURL_USE_HEAD=False,
         VSI_CACHE=False, GDAL_HTTP_CONNECTTIMEOUT=5, GDAL_HTTP_TIMEOUT=15,
         GDAL_HTTP_MAX_RETRY=1, GDAL_HTTP_RETRY_DELAY=0.5,
