@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 from math import degrees, radians, sin, cos, sqrt, isfinite
 from lamberthub import izzo2015
 import launch_sites as ls
@@ -21,6 +22,7 @@ KERNELS_TO_LOAD = [
 
 def initialize_spice_kernels():
     """Load SPICE kernels for lunar navigation calculations."""
+    _moon_position_at.cache_clear()
     for kernel in KERNELS_TO_LOAD:
         kernel_path = KERNEL_DIR / kernel
 
@@ -31,11 +33,20 @@ def initialize_spice_kernels():
 
         spice.furnsh(str(kernel_path))
 
+
+@lru_cache(maxsize=16384)
+def _moon_position_at(et):
+    return spice.spkpos("MOON", et, "J2000", "NONE", "EARTH")[0]
+
+
 def solve_lambert(earth_gm_km3_s2, departure_position_km, approach_j2000_km, tof_seconds):
     return izzo2015(earth_gm_km3_s2, departure_position_km, approach_j2000_km, tof_seconds)
 
 
-def estimate_parking_insertion(liftoff_et, launch_fixed, launch_lon, earth_gm_km3_s2, *, ascent_seconds, altitude_km, heading_deg):
+def estimate_parking_insertion(
+    liftoff_et, launch_fixed, launch_lon, earth_gm_km3_s2, *,
+    ascent_seconds, altitude_km, heading_deg, rotation=None,
+):
     
     insertion_et = liftoff_et + ascent_seconds
     # Calculate the position of the launch site in J2000 frame at liftoff
@@ -53,7 +64,8 @@ def estimate_parking_insertion(liftoff_et, launch_fixed, launch_lon, earth_gm_km
     tangent = cos(heading_rad) * north + sin(heading_rad) * east
     circular_speed_km_s = sqrt(earth_gm_km3_s2 / orbit_radius)
 
-    rotation = spice.pxform("IAU_EARTH", "J2000", insertion_et)
+    if rotation is None:
+        rotation = spice.pxform("IAU_EARTH", "J2000", insertion_et)
     position_km = rotation @ (orbit_radius * up)
     velocity_km_s = rotation @ (circular_speed_km_s * tangent)
 
@@ -103,7 +115,16 @@ def retrieve_launch_site_coordinates(launch_site_id):
     
     return launch_site["latitude"], launch_site["longitude"]
 
-def find_flight_opportunities(launch_site_id, landing_site, mission_profile, *, diagnostics=None):
+def flight_search_start():
+    now = datetime.now(timezone.utc)
+    start = now.replace(minute=(now.minute // 30) * 30, second=0, microsecond=0)
+    return start + timedelta(minutes=30) if start < now else start
+
+
+def find_flight_opportunities(
+    launch_site_id, landing_site, mission_profile, *, diagnostics=None,
+    start_utc=None, feasible_only=False,
+):
     """Find transfer candidates from the selected Earth pad to a lunar site.
 
     Args:
@@ -113,10 +134,13 @@ def find_flight_opportunities(launch_site_id, landing_site, mission_profile, *, 
             launch headings in degrees clockwise from north, transfer durations,
             and feasibility constraints. Headings default to due east (90 degrees).
         diagnostics: Optional dict populated with counts by first rejection reason.
+        start_utc: Optional fixed UTC search start; defaults to the next half hour.
+        feasible_only: Skip rejected trajectories while retaining rejection counts.
 
     Returns:
         A flat list with one entry per (liftoff, heading, coast, duration)
-        combination passing the TLI limit, ordered by liftoff time. Each entry holds the liftoff
+        combination passing the TLI limit (only feasible entries if feasible_only),
+        ordered by liftoff time. Each entry holds the liftoff
         and arrival times as UTC ISO strings, the parking-orbit coast in
         seconds, heading in degrees, transfer duration in hours, TLI delta-v
         in km/s, feasibility flag, and Earth-centred J2000 trajectory in km and km/s.
@@ -139,11 +163,7 @@ def find_flight_opportunities(launch_site_id, landing_site, mission_profile, *, 
     launch_site = spice.georec(radians(launch_lon), radians(launch_lat), 0.0, earth_radii[0], f)
     landing_site_km = spice.latrec(moon_radii[0], radians(landing_lon), radians(landing_lat))
 
-    now = datetime.now(timezone.utc)
-    grid_start = now.replace(minute=(now.minute // 30) * 30, second=0, microsecond=0)
-    if grid_start < now:
-        grid_start += timedelta(minutes=30)
-    
+    grid_start = start_utc if start_utc is not None else flight_search_start()
     now_et = spice.str2et(grid_start.strftime("%Y-%m-%d %H:%M:%S UTC"))
 
     search = mission_profile["search"]
@@ -168,6 +188,7 @@ def find_flight_opportunities(launch_site_id, landing_site, mission_profile, *, 
 
     for offset_seconds in range(0, horizon_seconds + 1, step_seconds):
         liftoff_et = now_et + offset_seconds
+        insertion_rotation = spice.pxform("IAU_EARTH", "J2000", liftoff_et + 300)
 
         for heading_deg in headings:
             insertion_et, insertion_state = estimate_parking_insertion(
@@ -177,10 +198,12 @@ def find_flight_opportunities(launch_site_id, landing_site, mission_profile, *, 
                 gm_earth_km3_s2,
                 ascent_seconds=300,
                 altitude_km=200,
-                heading_deg=heading_deg
+                heading_deg=heading_deg,
+                rotation=insertion_rotation,
             )
 
             for coast_seconds in (0, 900, 1800, 2700):
+                launch_sequence = None
                 tli_et = insertion_et + coast_seconds
                 state_at_tli = spice.prop2b(gm_earth_km3_s2, insertion_state, coast_seconds)
 
@@ -218,6 +241,10 @@ def find_flight_opportunities(launch_site_id, landing_site, mission_profile, *, 
                     v_inf = float(np.linalg.norm(v_arrival_rel))
                     inbound = float(np.dot(r_rel, v_arrival_rel)) < 0.0
 
+                    if feasible_only and not inbound:
+                        counts["outbound_arrival"] += 1
+                        continue
+
                     b = np.linalg.norm(np.cross(r_rel, v_arrival_rel)) / v_inf
                     a = gm_moon_km3_s2 / v_inf**2
                     periapsis_altitude_km = float(sqrt(a * a + b * b) - a - moon_radii[0])
@@ -231,8 +258,10 @@ def find_flight_opportunities(launch_site_id, landing_site, mission_profile, *, 
                     for elapsed_seconds in np.linspace(0, tof_seconds, int(sample_count)):
                         state = spice.prop2b(gm_earth_km3_s2, transfer_state, elapsed_seconds)
                         trajectory_points.append((tli_et + elapsed_seconds, state.tolist()))
-                        moon_position, _ = spice.spkpos("MOON", tli_et + elapsed_seconds, "J2000", "NONE", "EARTH")
+                        moon_position = _moon_position_at(float(tli_et + elapsed_seconds))
                         min_moon_distance_km = min(min_moon_distance_km, float(np.linalg.norm(state[:3] - moon_position)))
+                        if feasible_only and min_moon_distance_km < moon_radii[0]:
+                            break
 
                     # SPICE radii are NumPy scalars; response flags must be Python bools.
                     moon_collision = bool(min_moon_distance_km < moon_radii[0])
@@ -243,6 +272,14 @@ def find_flight_opportunities(launch_site_id, landing_site, mission_profile, *, 
                         counts["moon_collision"] += 1
                     else:
                         counts["feasible"] += 1
+
+                    if feasible_only and feasibility != "feasible":
+                        continue
+                    if launch_sequence is None:
+                        launch_sequence = sample_launch_sequence(
+                            liftoff_et, launch_site, insertion_et, insertion_state,
+                            coast_seconds, gm_earth_km3_s2,
+                        )
 
                     opportunities.append({
                         "liftoff_utc": spice.et2utc(liftoff_et, "ISOC", 1),
@@ -259,10 +296,9 @@ def find_flight_opportunities(launch_site_id, landing_site, mission_profile, *, 
                         "periapsis_altitude_km": periapsis_altitude_km,
                         "moon_collision": moon_collision,
                         "feasibility": feasibility,
-                        "trajectory": sample_launch_sequence(
-                            liftoff_et, launch_site, insertion_et, insertion_state,
-                            coast_seconds, gm_earth_km3_s2,
-                        ) + trajectory_points
+                        "trajectory": [
+                            (et, state.copy()) for et, state in launch_sequence
+                        ] + trajectory_points
                     })
 
     if diagnostics is not None:

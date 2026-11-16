@@ -1,4 +1,5 @@
 import json
+from datetime import datetime, timezone, timedelta
 import unittest
 from unittest.mock import patch
 
@@ -11,6 +12,8 @@ import main
 
 class FlightOpportunityTests(unittest.TestCase):
     def setUp(self):
+        lunar_engine._moon_position_at.cache_clear()
+        self.addCleanup(lunar_engine._moon_position_at.cache_clear)
         self.profile = {
             "launch": {"headings_deg": [70, 90, 110]},
             "search": {"days": 0, "step_minutes": 30},
@@ -125,6 +128,103 @@ class FlightOpportunityTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Launch headings"):
                     lunar_engine.find_flight_opportunities("KSC_LC39A", (0, 0), self.profile)
         self.insertion.assert_not_called()
+
+    def test_exact_moon_epochs_and_launch_samples_are_reused(self):
+        self.profile["transfer"]["duration_hours"] = [1, 2]
+        with patch("lunar_engine.sample_launch_sequence", wraps=lunar_engine.sample_launch_sequence) as launch:
+            results = lunar_engine.find_flight_opportunities("KSC_LC39A", (0, 0), self.profile)
+        self.assertEqual(len(results), 24)
+        self.assertEqual(launch.call_count, 12)
+        epochs = [call.args[1] for call in self.moon_position.call_args_list]
+        self.assertEqual(len(epochs), len(set(epochs)))
+        self.assertLess(len(epochs), 3 * 4 * (7 + 13))
+        rotations = [call for call in lunar_engine.spice.pxform.call_args_list
+                     if call.args[:2] == ("IAU_EARTH", "J2000")]
+        self.assertEqual(len(rotations), 1)
+        lunar_engine.find_flight_opportunities("KSC_LC39A", (1, 0), self.profile)
+        self.assertEqual(self.moon_position.call_count, len(epochs))
+        results[0]["trajectory"][0][1][0] = -1
+        self.assertEqual(results[1]["trajectory"][0][1][0], 6378.0)
+
+    def test_feasible_only_preserves_results_and_counts_without_discarded_trajectories(self):
+        self.profile["launch"]["headings_deg"] = [90]
+        solutions = [
+            (self.departure, -self.inbound),
+            (self.departure, self.inbound),
+            (self.departure, self.inbound),
+            (np.array([0, 20.0, 0]), self.inbound),
+        ]
+        self.moon_position.side_effect = lambda target, et, *args: (
+            np.array([6578.0 if et == 1200 else 384400.0, 0, 0]), 0,
+        )
+        self.solver.side_effect = solutions
+        baseline_counts = {}
+        baseline = lunar_engine.find_flight_opportunities(
+            "KSC_LC39A", (0, 0), self.profile, diagnostics=baseline_counts,
+        )
+        baseline_calls = self.moon_position.call_count
+        self.moon_position.reset_mock()
+        lunar_engine._moon_position_at.cache_clear()
+        self.solver.side_effect = solutions
+        counts = {}
+        with patch("lunar_engine.sample_launch_sequence", wraps=lunar_engine.sample_launch_sequence) as launch:
+            results = lunar_engine.find_flight_opportunities(
+                "KSC_LC39A", (0, 0), self.profile, diagnostics=counts, feasible_only=True,
+            )
+        self.assertEqual(results, [item for item in baseline if item["feasibility"] == "feasible"])
+        self.assertEqual(counts, baseline_counts)
+        self.assertEqual(counts, {"attempted": 4, "lambert_failed": 0, "delta_v_exceeded": 1,
+                                  "outbound_arrival": 1, "moon_collision": 1, "feasible": 1})
+        launch.assert_called_once()
+        self.assertLess(self.moon_position.call_count, baseline_calls)
+
+    def test_api_caches_orbits_but_fetches_weather_again(self):
+        start = datetime(2026, 11, 16, tzinfo=timezone.utc)
+        self.enterContext(patch("main.mission_profile", self.profile))
+        self.enterContext(patch("main.initialize_spice_kernels"))
+        self.enterContext(patch("main.flight_search_start", return_value=start))
+        time = "2026-11-15T00:00:00.0"
+        with patch("main.get_launch_weather", side_effect=[
+            {time: {"status": "first"}}, {time: {"status": "fresh"}},
+        ]) as weather, TestClient(main.app) as client:
+            request = {"launch_site_id": "KSC_LC39A", "landing_site": [0, 0]}
+            first = client.post("/flight_opportunities", json=request).json()
+            second = client.post("/flight_opportunities", json=request).json()
+        self.assertEqual(self.solver.call_count, 12)
+        self.assertEqual(weather.call_count, 2)
+        self.assertEqual(first["diagnostics"], second["diagnostics"])
+        self.assertEqual(second["opportunities"][0]["weather"], {"status": "fresh"})
+        self.assertEqual(first["opportunities"][0]["weather"], {"status": "first"})
+
+    def test_flight_cache_keys_include_grid_site_and_profile(self):
+        main.flight_results.clear()
+        self.addCleanup(main.flight_results.clear)
+        start = datetime(2026, 11, 16, tzinfo=timezone.utc)
+        request = main.FlightOpportunityRequest(launch_site_id="KSC_LC39A", landing_site=(0, 0))
+        with patch("main.flight_search_start", return_value=start) as grid, \
+             patch("main.find_flight_opportunities", return_value=[]) as search, \
+             patch("main.mission_profile", self.profile):
+            main.search_flight_opportunities(request)
+            with patch("main.spice_lock") as lock:
+                lock.__enter__.side_effect = AssertionError("Cache hits must not wait for SPICE")
+                main.search_flight_opportunities(request)
+            self.assertEqual(search.call_count, 1)
+            grid.return_value = start + timedelta(minutes=30)
+            main.search_flight_opportunities(request)
+            self.profile["transfer"]["approach_altitude_km"] = 200
+            main.search_flight_opportunities(request)
+            main.search_flight_opportunities(request.model_copy(update={"landing_site": (0, 1)}))
+            other_pad = next(site for site in main.ls.launch_sites if site != request.launch_site_id)
+            main.search_flight_opportunities(request.model_copy(update={"launch_site_id": other_pad}))
+            self.assertEqual(search.call_count, 5)
+
+    def test_search_start_rounds_up_without_advancing_an_exact_boundary(self):
+        boundary = datetime(2026, 11, 16, 12, 30, tzinfo=timezone.utc)
+        with patch("lunar_engine.datetime") as clock:
+            clock.now.return_value = boundary
+            self.assertEqual(lunar_engine.flight_search_start(), boundary)
+            clock.now.return_value = boundary + timedelta(microseconds=1)
+            self.assertEqual(lunar_engine.flight_search_start(), boundary + timedelta(minutes=30))
 
 
 class LaunchSequenceTests(unittest.TestCase):

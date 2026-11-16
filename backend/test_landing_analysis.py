@@ -134,6 +134,25 @@ class LandingAnalysisTests(unittest.TestCase):
                 self.assertEqual(client.get("/landing_map", params={"layer": "hydrogen"}).status_code, 200)
                 render.assert_called_once_with(lat=0, lon=0, layer="hydrogen")
 
+    def test_api_caches_only_warning_free_results_at_exact_times(self):
+        with patch("main.initialize_spice_kernels"), TestClient(main.app) as client, \
+             patch("main.get_terrain") as terrain, \
+             patch("main.analyze_landing_site", return_value={"warnings": [], "sunlight": {"visible_hours": 2}}) as calculate:
+            terrain.cache_info.return_value.currsize = 0
+            payload = {"lat": -89.9, "lon": 0, "et": 100, "duration_hours": 2}
+            first = client.post("/landing_analysis", json=payload).json()
+            first["sunlight"]["visible_hours"] = -1
+            self.assertEqual(client.post("/landing_analysis", json=payload).json()["sunlight"]["visible_hours"], 2)
+            self.assertEqual(calculate.call_count, 1)
+            client.post("/landing_analysis", json={**payload, "et": 100.001})
+            client.post("/landing_analysis", json={**payload, "duration_hours": 3})
+            client.post("/landing_analysis", json={**payload, "lat": -89.8})
+            self.assertEqual(calculate.call_count, 4)
+            calculate.return_value = {"warnings": ["Storage unavailable"]}
+            for _ in range(2):
+                client.post("/landing_analysis", json={**payload, "et": 200})
+            self.assertEqual(calculate.call_count, 6)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -6,7 +6,7 @@ import re
 import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
-from threading import Barrier, Event
+from threading import Barrier, BoundedSemaphore, Event
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 import unittest
@@ -140,6 +140,31 @@ class DataAccessTests(unittest.TestCase):
                 release.set()
             self.assertEqual(a.result(timeout=5)["lat"], -89)
             self.assertEqual(b.result(timeout=5)["lat"], -88)
+
+    def test_scientific_request_releases_slots_when_setup_or_cleanup_fails(self):
+        import main
+        failures = [
+            ("main.monotonic", RuntimeError("injected failure")),
+            ("main.metrics", RuntimeError("injected failure")),
+            ("main.metrics", [{}, RuntimeError("injected failure")]),
+            ("main.get_terrain", RuntimeError("injected failure")),
+            ("main.psutil.Process", RuntimeError("injected failure")),
+            ("main.data_log.info", RuntimeError("injected failure")),
+        ]
+        for target, failure in failures:
+            with self.subTest(target=target, failure=failure), \
+                 patch("main.analysis_slots", BoundedSemaphore(2)) as slots, \
+                 patch("main.get_terrain") as get_terrain, \
+                 patch("main.metrics", return_value={}), \
+                 patch("main.data_log.info"), \
+                 patch(target, side_effect=failure):
+                get_terrain.cache_info.return_value.currsize = 1
+                with self.assertRaisesRegex(RuntimeError, "injected failure"):
+                    with main.scientific_request():
+                        pass
+                self.assertTrue(slots.acquire(blocking=False))
+                self.assertTrue(slots.acquire(blocking=False))
+                self.assertFalse(slots.acquire(blocking=False))
 
     def test_independent_block_misses_do_not_share_a_network_lock(self):
         cache = ByteLRU(16)

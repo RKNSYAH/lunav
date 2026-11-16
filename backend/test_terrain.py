@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from rasterio.io import MemoryFile
@@ -98,6 +99,15 @@ class LunarTerrainTests(unittest.TestCase):
         self.assertIsNone(missing["slope_deg"])
         fallback = self.make_dem(pixel_size=240)
         self.assertEqual(self.make_dem(fallback=fallback).surface_properties(-89.7, 0)["slope_baseline_m"], 480)
+
+    def test_observer_elevation_is_reused_across_exact_horizon_rays(self):
+        dem = self.make_dem()
+        with patch.object(dem, "_sample", wraps=dem._sample) as sample:
+            self.assertEqual(dem.elevation_at(-89.99, 0), 0)
+            dem.get_horizon_elevation(-89.99, 0, 0, max_distance_m=3000)
+            dem.get_horizon_elevation(-89.99, 0, 90, max_distance_m=3000)
+        self.assertEqual(sample.call_count, 3)
+        self.assertEqual(dem.elevation_at.cache_info().hits, 2)
 
     def test_flat_sphere_includes_curvature(self):
         dem = self.make_dem()

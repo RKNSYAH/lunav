@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import requests
 from fastapi.testclient import TestClient
@@ -69,7 +69,8 @@ class LunarEndpointTests(unittest.TestCase):
             [candidates[1]["liftoff_utc"]], site["latitude"], site["longitude"]
         )
         search.assert_called_once_with(
-            self.launch_site_id, (10.0, 20.0), main.mission_profile, diagnostics={}
+            self.launch_site_id, (10.0, 20.0), main.mission_profile, diagnostics={},
+            start_utc=ANY, feasible_only=True,
         )
 
     def test_closest_opportunity_is_earliest_feasible(self):

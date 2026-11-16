@@ -38,3 +38,5 @@ vite.config.ts.timestamp-*
 #processed data
 /backend/r2_processed/
 /backend/data/
+
+backend/data.7z

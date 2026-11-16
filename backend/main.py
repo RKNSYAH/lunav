@@ -3,6 +3,7 @@ from lunar_engine import (
     get_moon_positions,
     get_moon_orientation,
     find_flight_opportunities,
+    flight_search_start,
     get_flight_trajectory,
     retrieve_launch_site_coordinates,
     site_angle,
@@ -25,6 +26,7 @@ from threading import BoundedSemaphore
 import os
 from time import monotonic
 import logging
+import json
 import psutil
 from typing import Annotated, Literal
 from terrain import MAX_DISTANCE_M, TerrainDataError
@@ -35,11 +37,12 @@ from synchronization import spice_lock
 from weather import get_launch_weather
 from landing_analysis import analyze_landing_site, region_map
 import shapefile
+from result_cache import ResultCache
 
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend" / "build"
 mission_profile = {
         "launch": {
-            "headings_deg": [70, 90, 110],
+            "headings_deg": [35, 50 ,70, 90, 110, 125, 145],
         },
         "search": {
             "days": 30,
@@ -57,26 +60,31 @@ if ANALYSIS_CONCURRENCY not in (1, 2):
 analysis_slots = BoundedSemaphore(ANALYSIS_CONCURRENCY)
 data_log = logging.getLogger("lunav.data")
 
+flight_results = ResultCache(max_entries=2, max_bytes=8 * 1024**2, ttl_seconds=1800)
+landing_results = ResultCache(max_entries=16, max_bytes=1024**2, ttl_seconds=300)
+
 
 @contextmanager
 def scientific_request():
     if not analysis_slots.acquire(blocking=False):
         raise HTTPException(status_code=503, detail="Scientific analysis is busy. Please retry.",
                             headers={"Retry-After": "5"})
-    started = monotonic()
-    before = metrics()
     try:
-        yield
-    finally:
+        started = monotonic()
+        before = metrics()
         try:
-            if get_terrain.cache_info().currsize:
-                get_terrain().flush_horizons()
+            yield
         finally:
-            after = metrics()
-            data_log.info("Scientific request seconds=%.3f rss_mb=%.1f storage=%s", monotonic() - started,
-                          psutil.Process().memory_info().rss / 1024**2,
-                          {k: round(v - before.get(k, 0), 4) for k, v in after.items()})
-            analysis_slots.release()
+            try:
+                if get_terrain.cache_info().currsize:
+                    get_terrain().flush_horizons()
+            finally:
+                after = metrics()
+                data_log.info("Scientific request seconds=%.3f rss_mb=%.1f storage=%s", monotonic() - started,
+                              psutil.Process().memory_info().rss / 1024**2,
+                              {k: round(v - before.get(k, 0), 4) for k, v in after.items()})
+    finally:
+        analysis_slots.release()
 
 Latitude = Annotated[float, Field(ge=-90, le=90, allow_inf_nan=False)]
 Longitude = Annotated[float, Field(ge=-180, le=180, allow_inf_nan=False)]
@@ -131,15 +139,32 @@ def starting_et(et: float | None) -> float:
 def search_flight_opportunities(req: FlightOpportunityRequest, diagnostics=None):
     if req.launch_site_id not in ls.launch_sites:
         raise HTTPException(status_code=404, detail="Launch site not found.")
-    with spice_lock:
-        return find_flight_opportunities(
-            req.launch_site_id, req.landing_site, mission_profile, diagnostics=diagnostics
-        )
+    start = flight_search_start()
+    profile_key = json.dumps(mission_profile, sort_keys=True)
+    key = (req.launch_site_id, req.landing_site, start, profile_key)
+    cached = flight_results.get(key)
+    if cached is None:
+        with spice_lock:
+            cached = flight_results.get(key)
+            if cached is None:
+                counts = {}
+                opportunities = find_flight_opportunities(
+                    req.launch_site_id, req.landing_site, json.loads(profile_key),
+                    diagnostics=counts, start_utc=start, feasible_only=True,
+                )
+                cached = (opportunities, counts)
+                flight_results.put(key, cached)
+    opportunities, counts = cached
+    if diagnostics is not None:
+        diagnostics.update(counts)
+    return opportunities
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     initialize_spice_kernels()
+    flight_results.clear()
+    landing_results.clear()
     print("LUNAV kernels initialized.")
     yield
 
@@ -270,8 +295,15 @@ def sunlight(params: Annotated[VisibilityQuery, Query()]):
 @app.post("/landing_analysis")
 def landing_analysis(params: LandingAnalysisRequest):
     """Estimate a surface stay from an assumed landing ET, independently of descent."""
+    key = (params.lat, params.lon, params.et, params.duration_hours)
+    cached = landing_results.get(key)
+    if cached is not None:
+        return cached
     with scientific_request():
-        return analyze_landing_site(**params.model_dump())
+        result = analyze_landing_site(**params.model_dump())
+    if result.get("warnings") == []:
+        landing_results.put(key, result)
+    return result
 
 
 @app.get("/landing_map")

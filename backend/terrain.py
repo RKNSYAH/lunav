@@ -134,6 +134,7 @@ class LunarTerrain:
                 (source["key"], source["etag"], row, col), lambda: self._read_block(row, col)
             )
         self._persistent_horizon = None
+        self.elevation_at = lru_cache(maxsize=256)(self.elevation_at)
 
     def _read_heights(self, src, window=None):
         band = src.read(1, window=window, masked=True).astype(np.float32)
