@@ -16,6 +16,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, FileResponse, Response
 from pydantic import BaseModel, Field
+import newrelic.agent
 import launch_sites as ls
 import requests
 import spiceypy as spice
@@ -223,6 +224,7 @@ app.add_middleware(
 
 @app.get("/health")
 async def health_check():
+    newrelic.agent.ignore_transaction()
     return {"status": "healthy"}
 
 @app.get("/launch_sites")
